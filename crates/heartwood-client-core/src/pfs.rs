@@ -2,6 +2,7 @@
 //! with Automatic Cross-Provider Failover and Sticky Causal `x-hw-min-lsn` Watermark Tracking.
 
 use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -240,6 +241,7 @@ pub struct PfsClusterTransport {
     pub endpoints: Vec<String>,
     pub roster_pubkeys: BTreeMap<u64, [u8; 32]>,
     pub pinned_superadmin_policy: Option<RollbackMultisigPolicy>,
+    pub virtual_host_domain: Option<String>,
     pub http: reqwest::Client,
     elastic_endpoints: RwLock<Vec<String>>,
     elastic_pubkeys: RwLock<BTreeMap<u64, [u8; 32]>>,
@@ -271,6 +273,27 @@ impl PfsClusterTransport {
         roster_hex: BTreeMap<u64, String>,
         pinned_superadmin_policy: Option<RollbackMultisigPolicy>,
     ) -> Result<Arc<Self>, String> {
+        Self::connect_with_options(
+            platform,
+            ca_pem,
+            endpoints,
+            roster_hex,
+            pinned_superadmin_policy,
+            None,
+            &[],
+        )
+        .await
+    }
+
+    pub async fn connect_with_options(
+        platform: String,
+        ca_pem: Option<&str>,
+        endpoints: Vec<String>,
+        roster_hex: BTreeMap<u64, String>,
+        pinned_superadmin_policy: Option<RollbackMultisigPolicy>,
+        virtual_host_domain: Option<String>,
+        dns_overrides: &[(String, IpAddr)],
+    ) -> Result<Arc<Self>, String> {
         if endpoints.is_empty() {
             return Err("At least one Heartwood endpoint URL is required".into());
         }
@@ -292,22 +315,38 @@ impl PfsClusterTransport {
                 .map_err(|e| format!("Invalid cluster CA PEM: {e}"))?;
             builder = builder.add_root_certificate(cert);
         }
+        for (host, ip) in dns_overrides {
+            let clean_host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+            if !clean_host.is_empty() {
+                // Port `0` instructs hyper's connector to preserve each endpoint URL's own port!
+                builder = builder.resolve(&clean_host, SocketAddr::new(*ip, 0));
+            }
+        }
+        let clean_vhost = virtual_host_domain
+            .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|d| !d.is_empty());
+        let norm_endpoints: Vec<String> = endpoints
+            .into_iter()
+            .map(|e| rewrite_url_hostname(e.trim_end_matches('/'), clean_vhost.as_deref()))
+            .collect();
+
         let http = builder.build().map_err(|e| e.to_string())?;
         let (first_ep, keys) =
-            perform_handshake(&http, &platform, &endpoints, &roster_pubkeys, true).await?;
+            perform_handshake(&http, &platform, &norm_endpoints, &roster_pubkeys, true).await?;
         let keys_arc = Arc::new(keys);
         let endpoint_sessions = DashMap::new();
         endpoint_sessions.insert(first_ep, Arc::clone(&keys_arc));
         let endpoint_telemetry = DashMap::new();
-        for ep in &endpoints {
+        for ep in &norm_endpoints {
             endpoint_telemetry.insert(ep.clone(), EndpointLoadTelemetry::default());
         }
 
         Ok(Arc::new(Self {
             platform,
-            endpoints,
+            endpoints: norm_endpoints,
             roster_pubkeys,
             pinned_superadmin_policy,
+            virtual_host_domain: clean_vhost,
             http,
             elastic_endpoints: RwLock::new(Vec::new()),
             elastic_pubkeys: RwLock::new(BTreeMap::new()),
@@ -321,6 +360,13 @@ impl PfsClusterTransport {
             rr_cursor: AtomicUsize::new(0),
             causal_min_lsn: AtomicU64::new(0),
         }))
+    }
+
+    fn rewrite_endpoint_vhost(&self, raw_url: &str) -> String {
+        rewrite_url_hostname(
+            raw_url.trim_end_matches('/'),
+            self.virtual_host_domain.as_deref(),
+        )
     }
 
     /// Snapshot of all currently active cluster endpoints (5 Core Validators + verified Elastic Replicas).
@@ -412,10 +458,11 @@ impl PfsClusterTransport {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0)
                     .min(100) as u8;
-                new_eps.push(https_addr.to_string());
+                let effective_ep = self.rewrite_endpoint_vhost(https_addr);
+                new_eps.push(effective_ep.clone());
                 new_pks.insert(rid, pk);
                 self.endpoint_telemetry
-                    .entry(https_addr.to_string())
+                    .entry(effective_ep)
                     .and_modify(|m| {
                         m.load_pct = r_load;
                         m.draining = false;
@@ -437,9 +484,10 @@ impl PfsClusterTransport {
         {
             for (ep_url, v) in loads_obj {
                 if let Some(pct) = v.as_u64() {
-                    let is_el = !self.endpoints.contains(ep_url);
+                    let mapped_url = self.rewrite_endpoint_vhost(ep_url);
+                    let is_el = !self.endpoints.contains(&mapped_url);
                     self.endpoint_telemetry
-                        .entry(ep_url.clone())
+                        .entry(mapped_url)
                         .and_modify(|m| {
                             m.load_pct = pct.min(100) as u8;
                             m.is_elastic_replica = is_el;
@@ -886,7 +934,7 @@ impl PfsClusterTransport {
         if path != "/auth/v1/cluster/endpoints" {
             self.maybe_auto_refresh_topology().await;
         }
-        let prefer_elastic = method == Method::GET;
+        let prefer_elastic = method == Method::GET || path == "/service/v1/sql/query";
         let ordered_eps = self.ordered_candidate_endpoints(prefer_elastic);
         let mut last_net_err = String::new();
 
@@ -1026,6 +1074,17 @@ impl PfsClusterTransport {
         extra_headers: &[(String, String)],
         header_signer: Option<&(dyn Fn(&str) -> Vec<(String, String)> + Send + Sync)>,
     ) -> Result<(reqwest::Response, Arc<PfsSessionKeys>, String), String> {
+        self.open_encrypted_sse_with_query_and_signer(path, None, extra_headers, header_signer)
+            .await
+    }
+
+    pub async fn open_encrypted_sse_with_query_and_signer(
+        &self,
+        path: &str,
+        query_opt: Option<&str>,
+        extra_headers: &[(String, String)],
+        header_signer: Option<&(dyn Fn(&str) -> Vec<(String, String)> + Send + Sync)>,
+    ) -> Result<(reqwest::Response, Arc<PfsSessionKeys>, String), String> {
         self.maybe_auto_refresh_topology().await;
         let ordered_eps = self.ordered_candidate_endpoints(true);
         let min_lsn = self.causal_lsn();
@@ -1040,7 +1099,8 @@ impl PfsClusterTransport {
                     continue;
                 }
             };
-            let (ticket, _, auth_opt, _, _) = sess.encrypt_request("GET", path, None, b"")?;
+            let (ticket, _, auth_opt, enc_q_opt, _) =
+                sess.encrypt_request("GET", path, query_opt, b"")?;
             let signed_hdrs = header_signer
                 .map(|f| f(&sess.session_id))
                 .unwrap_or_default();
@@ -1050,6 +1110,9 @@ impl PfsClusterTransport {
                 .header(HDR_ENVELOPE_TICKET, ticket);
             if let Some(ah) = auth_opt {
                 rb = rb.header(HDR_ENVELOPE_AUTH, ah);
+            }
+            if let Some(eq) = enc_q_opt {
+                rb = rb.header(HDR_ENC_QUERY, eq);
             }
             let has_min_lsn = extra_headers
                 .iter()
@@ -1092,6 +1155,44 @@ impl PfsClusterTransport {
 }
 
 async fn perform_handshake(
+    http: &reqwest::Client,
+    expected_platform: &str,
+    endpoints: &[String],
+    roster_pubkeys: &BTreeMap<u64, [u8; 32]>,
+    pin_to_responder_node: bool,
+) -> Result<(String, PfsSessionKeys), String> {
+    perform_handshake_inner(
+        http,
+        expected_platform,
+        endpoints,
+        roster_pubkeys,
+        pin_to_responder_node,
+    )
+    .await
+}
+
+fn rewrite_url_hostname(raw_url: &str, vhost_opt: Option<&str>) -> String {
+    let Some(vhost) = vhost_opt.filter(|s| !s.is_empty()) else {
+        return raw_url.to_string();
+    };
+    let Some((scheme, rest)) = raw_url.split_once("://") else {
+        return raw_url.to_string();
+    };
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let port_opt = if let Some(after_bracket) = authority.strip_prefix('[') {
+        after_bracket
+            .split_once(']')
+            .and_then(|(_, tail)| tail.strip_prefix(':'))
+    } else {
+        authority.rsplit_once(':').map(|(_, p)| p)
+    };
+    match port_opt.filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
+        Some(port) => format!("{scheme}://{vhost}:{port}"),
+        None => format!("{scheme}://{vhost}"),
+    }
+}
+
+async fn perform_handshake_inner(
     http: &reqwest::Client,
     expected_platform: &str,
     endpoints: &[String],

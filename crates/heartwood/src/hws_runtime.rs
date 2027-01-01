@@ -47,7 +47,10 @@ use parking_lot::RwLock;
 use tokio::sync::{broadcast, oneshot};
 use uuid::Uuid;
 
-use crate::security::verify_signed_admin_headers;
+use crate::security::{verify_signed_admin_headers, verify_signed_service_headers};
+use crate::service_api::{
+    authorize_service_changes_scope, service_stream_ack_key, service_stream_ack_uuid,
+};
 use crate::{AppContext, FrameworkError};
 
 pub const BUILTIN_REGISTER_ID: &str = "POST /auth/v1/register";
@@ -56,6 +59,7 @@ pub const BUILTIN_KEYS_ADD_ID: &str = "POST /auth/v1/keys/add";
 pub const BUILTIN_KEYS_REVOKE_ID: &str = "POST /auth/v1/keys/revoke";
 pub const BUILTIN_KEYS_LIST_ID: &str = "GET /auth/v1/keys";
 pub const BUILTIN_E2EE_GRANTS_ID: &str = "POST /auth/v1/e2ee/grants";
+pub const BUILTIN_SERVICE_STREAM_ACK_ID: &str = "POST /service/v1/changes/ack";
 const STREAM_ACK_PREFIX: &str = "POST /realtime/v1/";
 const STREAM_ACK_SUFFIX: &str = "/ack";
 const DEFAULT_MAX_SOCKETS_PER_PRINCIPAL: usize = 16;
@@ -81,6 +85,7 @@ pub type HwsRustHandler = Arc<
 #[derive(Clone)]
 pub struct HwsRuntime {
     pub compiled: Arc<HwsCompiledSchema>,
+    scoped_app_id: Option<String>,
     db: HeartwoodDatabase,
     bft: Arc<MysticetiNode>,
     rust_handlers: Arc<BTreeMap<String, HwsRustHandler>>,
@@ -120,8 +125,49 @@ impl HwsRuntime {
         live_superadmin_policy: Arc<RwLock<Option<RollbackMultisigPolicy>>>,
         allow_key_reset: Arc<AtomicBool>,
     ) -> Arc<Self> {
+        Self::new_scoped(
+            None,
+            compiled,
+            db,
+            bft,
+            rust_handlers,
+            live_superadmin_policy,
+            allow_key_reset,
+        )
+    }
+
+    pub fn new_for_hosted_app(
+        app_id: String,
+        compiled: Arc<HwsCompiledSchema>,
+        db: HeartwoodDatabase,
+        bft: Arc<MysticetiNode>,
+        rust_handlers: BTreeMap<String, HwsRustHandler>,
+        live_superadmin_policy: Arc<RwLock<Option<RollbackMultisigPolicy>>>,
+        allow_key_reset: Arc<AtomicBool>,
+    ) -> Arc<Self> {
+        Self::new_scoped(
+            Some(app_id),
+            compiled,
+            db,
+            bft,
+            rust_handlers,
+            live_superadmin_policy,
+            allow_key_reset,
+        )
+    }
+
+    fn new_scoped(
+        scoped_app_id: Option<String>,
+        compiled: Arc<HwsCompiledSchema>,
+        db: HeartwoodDatabase,
+        bft: Arc<MysticetiNode>,
+        rust_handlers: BTreeMap<String, HwsRustHandler>,
+        live_superadmin_policy: Arc<RwLock<Option<RollbackMultisigPolicy>>>,
+        allow_key_reset: Arc<AtomicBool>,
+    ) -> Arc<Self> {
         let rt = Arc::new(Self {
             compiled,
+            scoped_app_id,
             db,
             bft,
             rust_handlers: Arc::new(rust_handlers),
@@ -135,6 +181,27 @@ impl HwsRuntime {
             .set_signed_endpoint_executor(Arc::clone(&rt) as Arc<dyn SignedEndpointExecutor>);
         rt.spawn_owner_event_router();
         rt
+    }
+
+    async fn submit_app_write(
+        &self,
+        cmd: StateMachineCmd,
+    ) -> Result<CmdOutcome, heartwood_bft::ConsensusError> {
+        match &self.scoped_app_id {
+            None => self.bft.submit_write(cmd).await,
+            Some(app_id) => {
+                self.bft
+                    .submit_write(StateMachineCmd {
+                        idempotency_key: format!("app:{app_id}:{}", cmd.idempotency_key),
+                        payload: CmdPayload::ScopedAppCommand {
+                            app_id: app_id.clone(),
+                            inner_idempotency_key: cmd.idempotency_key,
+                            inner_payload: Box::new(cmd.payload),
+                        },
+                    })
+                    .await
+            }
+        }
     }
 
     fn spawn_owner_event_router(self: &Arc<Self>) {
@@ -421,7 +488,8 @@ impl HwsRuntime {
                         let rt = Arc::clone(&rt);
                         async move {
                             let roles = rt.db.list_admin_roles().unwrap_or_default();
-                            let pub_roles: Vec<serde_json::Value> = roles
+                            let s_roles = rt.db.list_service_roles().unwrap_or_default();
+                            let mut pub_roles: Vec<serde_json::Value> = roles
                                 .into_iter()
                                 .map(|r| {
                                     let role_cert: Option<serde_json::Value> =
@@ -432,12 +500,29 @@ impl HwsRuntime {
                                         };
                                     serde_json::json!({
                                         "role_name": r.role_name,
+                                        "role_kind": "admin",
                                         "key_epoch": r.key_epoch,
                                         "role_x25519_pubkey_hex": r.role_x25519_pubkey_hex,
                                         "role_cert": role_cert,
                                     })
                                 })
                                 .collect();
+                            for sr in s_roles {
+                                let role_cert: Option<serde_json::Value> =
+                                    if sr.signed_cert_json.is_empty() {
+                                        None
+                                    } else {
+                                        serde_json::from_slice(&sr.signed_cert_json).ok()
+                                    };
+                                pub_roles.push(serde_json::json!({
+                                    "role_name": sr.role_name,
+                                    "role_kind": "service",
+                                    "mode": sr.mode.as_str(),
+                                    "key_epoch": sr.key_epoch,
+                                    "role_x25519_pubkey_hex": sr.role_x25519_pubkey_hex,
+                                    "role_cert": role_cert,
+                                }));
+                            }
                             let (threshold_opt, sa_pks) =
                                 match rt.live_superadmin_policy.read().clone() {
                                 Some(pol) => (
@@ -640,8 +725,7 @@ impl HwsRuntime {
 
         let idemp = format!("hws:reg:{}:{}", parsed.principal_id, parsed.nonce);
         let outcome = self
-            .bft
-            .submit_write(StateMachineCmd {
+            .submit_app_write(StateMachineCmd {
                 idempotency_key: idemp,
                 payload: CmdPayload::SignedEndpointCall {
                     endpoint_id: BUILTIN_REGISTER_ID.to_string(),
@@ -824,8 +908,7 @@ impl HwsRuntime {
         }
         let idemp = format!("hws:{}:{}", auth_hdrs.principal_id, auth_hdrs.nonce);
         let outcome = self
-            .bft
-            .submit_write(StateMachineCmd {
+            .submit_app_write(StateMachineCmd {
                 idempotency_key: idemp,
                 payload: CmdPayload::SignedEndpointCall {
                     endpoint_id: endpoint_id.to_string(),
@@ -1041,6 +1124,73 @@ impl HwsRuntime {
                     }
                 }
             }
+            HwsAuth::Service {
+                any_roles,
+                required_permissions,
+            } => {
+                let sign_bytes = if ep.method == HttpMethod::Get {
+                    canonical_query_bytes(&query_params)
+                } else {
+                    req_bytes.clone()
+                };
+                let is_mutation = matches!(&ep.body, HwsEndpointBody::Atomic { .. })
+                    || ep.method != HttpMethod::Get;
+                let raw_service_id = headers
+                    .get("x-hw-service-id")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                match verify_signed_service_headers(
+                    &self.db,
+                    &ep.endpoint_id(),
+                    &headers,
+                    &sign_bytes,
+                    Some(is_mutation),
+                    any_roles,
+                    required_permissions,
+                ) {
+                    Ok((svc, nonce, timestamp_ms, sig_bytes)) => {
+                        if !is_mutation {
+                            if let Err(e) = self.db.check_and_record_read_nonce(
+                                "service_ep_read",
+                                &svc.service_id,
+                                &ep.endpoint_id(),
+                                &nonce,
+                                current_unix_ms(),
+                                HWS_MAX_TIMESTAMP_SKEW_MS * 2 + 5_000,
+                            ) {
+                                return (
+                                    StatusCode::UNAUTHORIZED,
+                                    Json(serde_json::json!({ "error": e })),
+                                )
+                                    .into_response();
+                            }
+                        }
+                        let cache_key = HeartwoodDatabase::signed_call_cache_key(
+                            pfs_session_id.as_deref(),
+                            &ep.endpoint_id(),
+                            &raw_service_id,
+                            "service",
+                            &nonce,
+                            timestamp_ms,
+                            &sign_bytes,
+                            &sig_bytes,
+                        );
+                        self.db.mark_signed_call_preverified(cache_key);
+                        Some(SignedHeaders {
+                            principal_id: raw_service_id,
+                            key_id: "service".to_string(),
+                            nonce,
+                            timestamp_ms,
+                            sig_bytes,
+                        })
+                    }
+                    Err((st, msg)) => {
+                        return (st, Json(serde_json::json!({ "error": msg }))).into_response();
+                    }
+                }
+            }
         };
 
         match &ep.body {
@@ -1110,8 +1260,7 @@ impl HwsRuntime {
                     // into the `Mysticeti-BFT` DAG so peers 2–5 verify and compile SQL independently!
                     let idemp = format!("hws:{}:{}", auth.principal_id, auth.nonce);
                     match self
-                        .bft
-                        .submit_write(StateMachineCmd {
+                        .submit_app_write(StateMachineCmd {
                             idempotency_key: idemp,
                             payload: CmdPayload::SignedEndpointCall {
                                 endpoint_id: ep.endpoint_id(),
@@ -1326,7 +1475,7 @@ impl HwsRuntime {
                     let _ = self.bft.sync_replica_to_quorum_head().await;
                 }
                 if let Ok(head) = self.bft.ensure_linearizable_lsn().await {
-                    if head > self.db.applied_lsn() {
+                    if self.scoped_app_id.is_none() && head > self.db.applied_lsn() {
                         if self.bft.is_elastic_replica() {
                             let _ = self.bft.sync_replica_to_quorum_head().await;
                         }
@@ -1736,27 +1885,56 @@ impl SignedEndpointExecutor for HwsRuntime {
             .map_err(|e| e.to_string())?;
             return Ok(());
         }
-        if let Some(ep) = self.compiled.endpoint_by_id.get(endpoint_id) {
-            if ep.auth.is_admin() {
-                let snap = storage.latest_snapshot();
-                let admin = self
-                    .db
-                    .resolve_admin_account_on(&*snap, None, principal_id)
-                    .ok_or_else(|| format!("Unknown admin account '{principal_id}'"))?;
-                if !admin.is_active() {
-                    return Err(format!("Admin '{principal_id}' is revoked/frozen"));
-                }
-                let digest = canonical_admin_request_digest_with_pfs(
-                    pfs_session_id,
-                    endpoint_id,
-                    principal_id,
-                    nonce,
-                    timestamp_ms,
-                    req_bytes,
-                );
-                return verify_ed25519_digest(&admin.ed25519_pubkey, &digest, client_sig)
-                    .map_err(|e| e.to_string());
+        if endpoint_id == BUILTIN_SERVICE_STREAM_ACK_ID
+            || self
+                .compiled
+                .endpoint_by_id
+                .get(endpoint_id)
+                .is_some_and(|ep| ep.auth.is_service())
+        {
+            let snap = storage.latest_snapshot();
+            let svc = self
+                .db
+                .resolve_service_account_on(&*snap, None, principal_id)
+                .ok_or_else(|| format!("Unknown service principal '{principal_id}'"))?;
+            if !svc.is_active() {
+                return Err(format!("Service principal '{principal_id}' is revoked/frozen"));
             }
+            let digest = canonical_admin_request_digest_with_pfs(
+                pfs_session_id,
+                endpoint_id,
+                principal_id,
+                nonce,
+                timestamp_ms,
+                req_bytes,
+            );
+            return verify_ed25519_digest(&svc.ed25519_pubkey, &digest, client_sig)
+                .map_err(|e| e.to_string());
+        }
+        if self
+            .compiled
+            .endpoint_by_id
+            .get(endpoint_id)
+            .is_some_and(|ep| ep.auth.is_admin())
+        {
+            let snap = storage.latest_snapshot();
+            let admin = self
+                .db
+                .resolve_admin_account_on(&*snap, None, principal_id)
+                .ok_or_else(|| format!("Unknown admin account '{principal_id}'"))?;
+            if !admin.is_active() {
+                return Err(format!("Admin '{principal_id}' is revoked/frozen"));
+            }
+            let digest = canonical_admin_request_digest_with_pfs(
+                pfs_session_id,
+                endpoint_id,
+                principal_id,
+                nonce,
+                timestamp_ms,
+                req_bytes,
+            );
+            return verify_ed25519_digest(&admin.ed25519_pubkey, &digest, client_sig)
+                .map_err(|e| e.to_string());
         }
         let snap = storage.latest_snapshot();
         let (pubkey, _role) = self.lookup_active_pubkey(&*snap, None, catalog, principal_id, key_id)?;
@@ -2296,22 +2474,72 @@ impl SignedEndpointExecutor for HwsRuntime {
             ));
         }
 
-        // 1a. Check if this is an operational `auth: admin(...)` `.hws` atomic mutation!
+        // 1a. Check if this is an operational `auth: admin(...)` or machine `auth: service(...)` mutation!
+        let is_service_stream_ack = endpoint_id == BUILTIN_SERVICE_STREAM_ACK_ID;
+        let is_service_ep = is_service_stream_ack
+            || self
+                .compiled
+                .endpoint_by_id
+                .get(endpoint_id)
+                .is_some_and(|ep| ep.auth.is_service());
         let is_admin_ep = self
             .compiled
             .endpoint_by_id
             .get(endpoint_id)
             .is_some_and(|ep| ep.auth.is_admin());
 
-        let caller_role = if is_admin_ep {
-            let ep = self.compiled.endpoint_by_id.get(endpoint_id).unwrap();
-            let HwsAuth::Admin {
-                ref any_roles,
-                ref required_permissions,
-            } = ep.auth
-            else {
-                unreachable!()
-            };
+        let caller_role = if is_service_ep {
+            let svc = self
+                .db
+                .resolve_service_account_on(storage, Some(overlay), principal_id)
+                .ok_or_else(|| CmdOutcome::Rejected {
+                    code: RejectCode::Unauthorized,
+                    message: format!("Unknown service principal '{principal_id}'"),
+                })?;
+            if !svc.is_active() {
+                return Err(CmdOutcome::Rejected {
+                    code: RejectCode::Unauthorized,
+                    message: format!(
+                        "Service principal '{}' is revoked/frozen: {}",
+                        svc.service_id,
+                        svc.revoked_reason.as_deref().unwrap_or("revoked")
+                    ),
+                });
+            }
+            if !sig_already_verified {
+                let digest = canonical_admin_request_digest_with_pfs(
+                    pfs_session_id,
+                    endpoint_id,
+                    principal_id,
+                    nonce,
+                    timestamp_ms,
+                    req_bytes,
+                );
+                verify_ed25519_digest(&svc.ed25519_pubkey, &digest, client_sig).map_err(|e| {
+                    CmdOutcome::Rejected {
+                        code: RejectCode::Unauthorized,
+                        message: e.to_string(),
+                    }
+                })?;
+            }
+            let s_roles = HeartwoodDatabase::read_all_service_roles_on(storage, Some(overlay));
+            if !is_service_stream_ack {
+                let ep = self.compiled.endpoint_by_id.get(endpoint_id).unwrap();
+                let HwsAuth::Service {
+                    ref any_roles,
+                    ref required_permissions,
+                } = ep.auth
+                else {
+                    unreachable!()
+                };
+                svc.satisfies_endpoint_auth(&s_roles, true, any_roles, required_permissions)
+                    .map_err(|message| CmdOutcome::Rejected {
+                        code: RejectCode::Unauthorized,
+                        message,
+                    })?;
+            }
+            "service".to_string()
+        } else if is_admin_ep {
             let admin = self
                 .db
                 .resolve_admin_account_on(storage, Some(overlay), principal_id)
@@ -2346,6 +2574,14 @@ impl SignedEndpointExecutor for HwsRuntime {
                 })?;
             }
             let roles_map = HeartwoodDatabase::read_all_admin_roles_on(storage, Some(overlay));
+            let ep = self.compiled.endpoint_by_id.get(endpoint_id).unwrap();
+            let HwsAuth::Admin {
+                ref any_roles,
+                ref required_permissions,
+            } = ep.auth
+            else {
+                unreachable!()
+            };
             if !admin.satisfies_auth(&roles_map, any_roles, required_permissions) {
                 return Err(CmdOutcome::Rejected {
                     code: RejectCode::Unauthorized,
@@ -2781,6 +3017,143 @@ impl SignedEndpointExecutor for HwsRuntime {
                             .push(pid_uuid)
                             .push(key_id)
                             .push(stream_name)
+                            .push(acked_lsn as i64)
+                            .push(acked_seq as i64)
+                            .push(event_hash)
+                            .push(hlc_ts as i64),
+                        lsn,
+                        hlc_ts,
+                        None,
+                        event_seq,
+                    )
+                    .map_err(map_sql_err_simple)?;
+                return Ok((
+                    CmdOutcome::SqlOk {
+                        lsn,
+                        rows_affected: rows,
+                        returning: ret,
+                    },
+                    deltas_to_events(lsn, hlc_ts, deltas),
+                    Vec::new(),
+                ));
+            }
+        }
+
+        // 3c. Handle built-in signed monotonic Service Principal changefeed ACK (`POST /service/v1/changes/ack`)
+        if is_service_stream_ack {
+            let target = raw_json
+                .get("target")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CmdOutcome::Rejected {
+                    code: RejectCode::SchemaOrParseError,
+                    message: "Missing target".into(),
+                })?;
+            let consumer_group = raw_json
+                .get("consumer_group")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(key_id);
+            let acked_lsn = raw_json
+                .get("acked_lsn")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| CmdOutcome::Rejected {
+                    code: RejectCode::SchemaOrParseError,
+                    message: "Missing acked_lsn".into(),
+                })?;
+            let acked_seq = raw_json
+                .get("acked_seq")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let event_hash = raw_json
+                .get("event_hash")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+
+            let svc = self
+                .db
+                .resolve_service_account_on(storage, Some(overlay), principal_id)
+                .ok_or_else(|| CmdOutcome::Rejected {
+                    code: RejectCode::Unauthorized,
+                    message: format!("Unknown service principal '{principal_id}'"),
+                })?;
+            let s_roles = HeartwoodDatabase::read_all_service_roles_on(storage, Some(overlay));
+            authorize_service_changes_scope(&svc, &s_roles, target).map_err(|(_, msg)| {
+                CmdOutcome::Rejected {
+                    code: RejectCode::Unauthorized,
+                    message: msg,
+                }
+            })?;
+
+            let pid_uuid = service_stream_ack_uuid(&svc.service_id);
+            let ack_key = service_stream_ack_key(&svc.service_id, consumer_group, target);
+            let existing = sql_exec
+                .execute_query_readonly(
+                    storage,
+                    Some(overlay),
+                    catalog,
+                    "SELECT acked_lsn, acked_seq FROM _stream_acks WHERE ack_key = $1",
+                    &SqlParams::new().push(&ack_key),
+                    hlc_ts,
+                )
+                .map_err(map_sql_err_simple)?;
+            if let Some(row) = existing.rows.first() {
+                let prev_lsn = row[0].as_i128().unwrap_or(0) as u64;
+                let prev_seq = row[1].as_i128().unwrap_or(0) as u64;
+                if (acked_lsn, acked_seq) <= (prev_lsn, prev_seq) {
+                    return Ok((
+                        CmdOutcome::SqlOk {
+                            lsn,
+                            rows_affected: 0,
+                            returning: None,
+                        },
+                        Vec::new(),
+                        Vec::new(),
+                    ));
+                }
+                let (rows, deltas, ret) = sql_exec
+                    .execute_dml_readonly_catalog_with_returning(
+                        storage,
+                        overlay,
+                        catalog,
+                        "UPDATE _stream_acks SET acked_lsn = $2, acked_seq = $3, event_hash = $4, acked_at = $5 \
+                         WHERE ack_key = $1",
+                        &SqlParams::new()
+                            .push(&ack_key)
+                            .push(acked_lsn as i64)
+                            .push(acked_seq as i64)
+                            .push(event_hash)
+                            .push(hlc_ts as i64),
+                        lsn,
+                        hlc_ts,
+                        None,
+                        event_seq,
+                    )
+                    .map_err(map_sql_err_simple)?;
+                return Ok((
+                    CmdOutcome::SqlOk {
+                        lsn,
+                        rows_affected: rows,
+                        returning: ret,
+                    },
+                    deltas_to_events(lsn, hlc_ts, deltas),
+                    Vec::new(),
+                ));
+            } else {
+                let (rows, deltas, ret) = sql_exec
+                    .execute_dml_readonly_catalog_with_returning(
+                        storage,
+                        overlay,
+                        catalog,
+                        "INSERT INTO _stream_acks (ack_key, principal_id, key_id, stream_name, acked_lsn, acked_seq, event_hash, acked_at) \
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                        &SqlParams::new()
+                            .push(&ack_key)
+                            .push(pid_uuid)
+                            .push(consumer_group)
+                            .push(target)
                             .push(acked_lsn as i64)
                             .push(acked_seq as i64)
                             .push(event_hash)

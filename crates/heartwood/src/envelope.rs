@@ -23,8 +23,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Request, State};
-use axum::http::{HeaderValue, StatusCode, Uri};
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -64,10 +64,85 @@ const DEFAULT_PFS_SESSION_TTL_MS: u64 = 15 * 60 * 1_000;
 pub const PFS_TICKET_EPOCH_DURATION_MS: u64 = 15 * 60 * 1_000;
 const PFS_TICKET_SLOT_PREFIX: &str = "hw_pfs_slot_v2:";
 
-/// Zero-downtime hot-reloading TLS 1.3 certificate resolver (`ResolvesServerCert`) that:
+#[derive(Debug, Clone)]
+pub struct LoadedTlsSlot {
+    pub cert_slot_id: String,
+    pub bundle_epoch: u64,
+    pub domains: Vec<String>,
+    pub x509_blake3: [u8; 32],
+    pub ck: Arc<CertifiedKey>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NegotiatedTlsConnInfo {
+    pub sni: Option<String>,
+    pub x509_blake3: [u8; 32],
+    pub covered_domains: Vec<String>,
+}
+
+pub fn normalize_hostname_only(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    let host_part = if let Some(rest) = t.strip_prefix('[') {
+        rest.split(']')
+            .next()
+            .map(|ip6| format!("[{ip6}]"))
+            .unwrap_or_default()
+    } else {
+        t.split(':').next().unwrap_or("").to_string()
+    };
+    host_part.trim_end_matches('.').to_ascii_lowercase()
+}
+
+pub fn extract_request_hostname(headers: &HeaderMap, uri: &Uri) -> Option<String> {
+    if let Some(h) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        let clean = normalize_hostname_only(h);
+        if !clean.is_empty() {
+            return Some(clean);
+        }
+    }
+    uri.host()
+        .map(normalize_hostname_only)
+        .filter(|s| !s.is_empty())
+}
+
+/// RFC 6125 single-label wildcard + exact domain matcher (`"*.example.com"` covers `"a.example.com"`,
+/// not `"a.b.example.com"` or `"example.com"`).
+pub fn hostname_matches_cert_domains(hostname: &str, covered_domains: &[String]) -> bool {
+    let host = normalize_hostname_only(hostname);
+    if host.is_empty() || covered_domains.is_empty() {
+        return true;
+    }
+    for pat in covered_domains {
+        let clean_pat = pat.trim().trim_end_matches('.').to_ascii_lowercase();
+        if clean_pat.is_empty() {
+            continue;
+        }
+        if host == clean_pat {
+            return true;
+        }
+        if let Some(suffix) = clean_pat.strip_prefix("*.") {
+            // RFC 6125 / WebPKI requires at least two labels in a wildcard base (`*.example.com`,
+            // never a single-label TLD like `*.localhost` or `*.com`).
+            if suffix.contains('.') {
+                if let Some(prefix_dot) = host.strip_suffix(suffix) {
+                    if let Some(label) = prefix_dot.strip_suffix('.') {
+                        if !label.is_empty() && !label.contains('.') {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Zero-downtime hot-reloading multi-domain SNI TLS 1.3 certificate resolver (`ResolvesServerCert`) that:
 /// 1. Atomically swaps renewed BFT-replicated WebPKI / Let's Encrypt certificate chains in RAM
-///    (`0` dropped TCP/HTTP2/SSE streams, `0` process restarts), keeping `PfsEnvelopeState`'s
-///    inner `node_x509_blake3` signature binding synchronized in lockstep.
+///    per `cert_slot_id` (`"_platform"` + custom-domain `"app:<app_id>"` slots, `0` dropped streams).
 /// 2. Answers RFC 8737 `TLS-ALPN-01` (`acme-tls/1`) validation handshakes directly on port `443`
 ///    from `SPACE_ACME_CHALLENGES` (port `80` stays closed, zero external Certbot required).
 pub struct DynamicTlsCertResolver {
@@ -75,6 +150,7 @@ pub struct DynamicTlsCertResolver {
     active_x509_blake3: RwLock<[u8; 32]>,
     active_epoch: AtomicU64,
     active_domains: RwLock<Vec<String>>,
+    slot_certs: DashMap<String, Arc<LoadedTlsSlot>>,
     db: RwLock<Option<heartwood_storage::HeartwoodDatabase>>,
     pfs_state: RwLock<Option<PfsEnvelopeState>>,
     alpn_cache: DashMap<(String, [u8; 32]), Arc<CertifiedKey>>,
@@ -113,10 +189,125 @@ impl DynamicTlsCertResolver {
             active_x509_blake3: RwLock::new(init_hash),
             active_epoch: AtomicU64::new(0),
             active_domains: RwLock::new(Vec::new()),
+            slot_certs: DashMap::new(),
             db: RwLock::new(None),
             pfs_state: RwLock::new(None),
             alpn_cache: DashMap::new(),
         }))
+    }
+
+    pub fn slot_bundle_epoch(&self, cert_slot_id: &str) -> u64 {
+        if cert_slot_id.is_empty()
+            || cert_slot_id == heartwood_storage::DEFAULT_PLATFORM_TLS_SLOT
+        {
+            return self.active_bundle_epoch();
+        }
+        self.slot_certs
+            .get(cert_slot_id)
+            .map(|s| s.bundle_epoch)
+            .unwrap_or(0)
+    }
+
+    pub fn active_slot_ids(&self) -> Vec<String> {
+        self.slot_certs.iter().map(|e| e.key().clone()).collect()
+    }
+
+    pub fn remove_slot(&self, cert_slot_id: &str) {
+        if cert_slot_id != heartwood_storage::DEFAULT_PLATFORM_TLS_SLOT {
+            self.slot_certs.remove(cert_slot_id);
+        }
+    }
+
+    pub fn list_loaded_slots(&self) -> Vec<LoadedTlsSlot> {
+        let mut out: Vec<LoadedTlsSlot> = self
+            .slot_certs
+            .iter()
+            .map(|e| (**e.value()).clone())
+            .collect();
+        out.sort_by(|a, b| a.cert_slot_id.cmp(&b.cert_slot_id));
+        out
+    }
+
+    pub fn resolve_slot_for_sni(&self, sni_opt: Option<&str>) -> Option<Arc<LoadedTlsSlot>> {
+        let sni = sni_opt
+            .map(normalize_hostname_only)
+            .filter(|s| !s.is_empty());
+        if let Some(ref host) = sni {
+            // 1. Prefer exact domain match (prioritizing dedicated app slots over `_platform`)
+            let mut exact_hit: Option<Arc<LoadedTlsSlot>> = None;
+            for entry in self.slot_certs.iter() {
+                let slot = entry.value();
+                let is_exact = slot.domains.iter().any(|d| {
+                    d.trim()
+                        .trim_end_matches('.')
+                        .eq_ignore_ascii_case(host)
+                });
+                if is_exact {
+                    let prefer = match &exact_hit {
+                        None => true,
+                        Some(prev) => {
+                            let prev_is_plat = prev.cert_slot_id
+                                == heartwood_storage::DEFAULT_PLATFORM_TLS_SLOT;
+                            let cur_is_plat = slot.cert_slot_id
+                                == heartwood_storage::DEFAULT_PLATFORM_TLS_SLOT;
+                            (prev_is_plat && !cur_is_plat)
+                                || (prev_is_plat == cur_is_plat
+                                    && slot.bundle_epoch > prev.bundle_epoch)
+                        }
+                    };
+                    if prefer {
+                        exact_hit = Some(Arc::clone(slot));
+                    }
+                }
+            }
+            if exact_hit.is_some() {
+                return exact_hit;
+            }
+
+            // 2. Wildcard match (`*.domain`)
+            let mut wild_hit: Option<Arc<LoadedTlsSlot>> = None;
+            for entry in self.slot_certs.iter() {
+                let slot = entry.value();
+                if hostname_matches_cert_domains(host, &slot.domains) {
+                    let prefer = match &wild_hit {
+                        None => true,
+                        Some(prev) => {
+                            let prev_is_plat = prev.cert_slot_id
+                                == heartwood_storage::DEFAULT_PLATFORM_TLS_SLOT;
+                            let cur_is_plat = slot.cert_slot_id
+                                == heartwood_storage::DEFAULT_PLATFORM_TLS_SLOT;
+                            (prev_is_plat && !cur_is_plat)
+                                || (prev_is_plat == cur_is_plat
+                                    && slot.bundle_epoch > prev.bundle_epoch)
+                        }
+                    };
+                    if prefer {
+                        wild_hit = Some(Arc::clone(slot));
+                    }
+                }
+            }
+            if wild_hit.is_some() {
+                return wild_hit;
+            }
+        }
+        self.slot_certs
+            .get(heartwood_storage::DEFAULT_PLATFORM_TLS_SLOT)
+            .map(|e| Arc::clone(e.value()))
+    }
+
+    pub fn negotiated_info_for_sni(&self, sni_opt: Option<&str>) -> NegotiatedTlsConnInfo {
+        if let Some(slot) = self.resolve_slot_for_sni(sni_opt) {
+            return NegotiatedTlsConnInfo {
+                sni: sni_opt.map(str::to_string),
+                x509_blake3: slot.x509_blake3,
+                covered_domains: slot.domains.clone(),
+            };
+        }
+        NegotiatedTlsConnInfo {
+            sni: sni_opt.map(str::to_string),
+            x509_blake3: *self.active_x509_blake3.read(),
+            covered_domains: self.active_domains.read().clone(),
+        }
     }
 
     pub fn bind_runtime(
@@ -143,7 +334,7 @@ impl DynamicTlsCertResolver {
     }
 
     /// Atomically hot-swaps the active X.509 certificate chain + private signing key in RAM
-    /// without dropping any in-flight HTTP/2 or SSE connection.
+    /// for the primary cluster slot (`"_platform"`) without dropping in-flight connections.
     pub fn hot_swap_pem(
         &self,
         bundle_epoch: u64,
@@ -151,14 +342,47 @@ impl DynamicTlsCertResolver {
         cert_chain_pem: &str,
         key_pem: &str,
     ) -> anyhow::Result<()> {
-        let ck = certified_key_from_pem(cert_chain_pem, key_pem)?;
+        self.hot_swap_slot_pem(
+            heartwood_storage::DEFAULT_PLATFORM_TLS_SLOT,
+            bundle_epoch,
+            domains,
+            cert_chain_pem,
+            key_pem,
+        )
+    }
+
+    /// Atomically hot-swaps an SNI certificate slot (`"_platform"` or `"app:<app_id>"`) in RAM.
+    pub fn hot_swap_slot_pem(
+        &self,
+        cert_slot_id: &str,
+        bundle_epoch: u64,
+        domains: Vec<String>,
+        cert_chain_pem: &str,
+        key_pem: &str,
+    ) -> anyhow::Result<()> {
+        let slot_key = if cert_slot_id.is_empty() {
+            heartwood_storage::DEFAULT_PLATFORM_TLS_SLOT.to_string()
+        } else {
+            cert_slot_id.to_string()
+        };
+        let ck = Arc::new(certified_key_from_pem(cert_chain_pem, key_pem)?);
         let new_hash = *blake3::hash(cert_chain_pem.as_bytes()).as_bytes();
-        *self.active_cert.write() = Arc::new(ck);
-        *self.active_x509_blake3.write() = new_hash;
-        *self.active_domains.write() = domains;
-        self.active_epoch.store(bundle_epoch, Ordering::Release);
-        if let Some(ref pfs) = *self.pfs_state.read() {
-            pfs.set_node_x509_blake3(new_hash);
+        let loaded = Arc::new(LoadedTlsSlot {
+            cert_slot_id: slot_key.clone(),
+            bundle_epoch,
+            domains: domains.clone(),
+            x509_blake3: new_hash,
+            ck: Arc::clone(&ck),
+        });
+        self.slot_certs.insert(slot_key.clone(), loaded);
+        if slot_key == heartwood_storage::DEFAULT_PLATFORM_TLS_SLOT {
+            *self.active_cert.write() = ck;
+            *self.active_x509_blake3.write() = new_hash;
+            *self.active_domains.write() = domains;
+            self.active_epoch.store(bundle_epoch, Ordering::Release);
+            if let Some(ref pfs) = *self.pfs_state.read() {
+                pfs.set_node_x509_blake3(new_hash);
+            }
         }
         Ok(())
     }
@@ -221,6 +445,9 @@ impl ResolvesServerCert for DynamicTlsCertResolver {
                     }
                 }
             }
+        }
+        if let Some(slot) = self.resolve_slot_for_sni(client_hello.server_name()) {
+            return Some(Arc::clone(&slot.ck));
         }
         Some(Arc::clone(&self.active_cert.read()))
     }
@@ -298,10 +525,72 @@ pub fn build_rustls_server_config(
     Ok(Arc::new(cfg))
 }
 
+/// Per-connection TLS stream wrapper tracking negotiated SNI & served X.509 certificate metadata
+/// for RFC 9110 §15.5.20 `421 Misdirected Request` enforcement and per-domain PFS X.509 pinning.
+pub struct TrackedTlsStream {
+    inner: TlsStream<TcpStream>,
+    peer_addr: SocketAddr,
+    registry: Option<Arc<DashMap<SocketAddr, NegotiatedTlsConnInfo>>>,
+}
+
+impl Drop for TrackedTlsStream {
+    fn drop(&mut self) {
+        if let Some(ref reg) = self.registry {
+            reg.remove(&self.peer_addr);
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for TrackedTlsStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for TrackedTlsStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
 /// Slowloris-safe async TLS 1.3 / mTLS listener implementing `axum::serve::Listener`.
 pub struct RustlsAxumListener {
     local_addr: SocketAddr,
-    accepted_rx: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
+    accepted_rx: mpsc::Receiver<(TrackedTlsStream, SocketAddr)>,
     accept_task: tokio::task::JoinHandle<()>,
 }
 
@@ -309,6 +598,15 @@ impl RustlsAxumListener {
     pub async fn bind(
         addr: SocketAddr,
         tls_cfg: Arc<rustls::ServerConfig>,
+    ) -> anyhow::Result<Self> {
+        Self::bind_with_sni_tracker(addr, tls_cfg, None, None).await
+    }
+
+    pub async fn bind_with_sni_tracker(
+        addr: SocketAddr,
+        tls_cfg: Arc<rustls::ServerConfig>,
+        resolver: Option<Arc<DynamicTlsCertResolver>>,
+        active_conns: Option<Arc<DashMap<SocketAddr, NegotiatedTlsConnInfo>>>,
     ) -> anyhow::Result<Self> {
         let tcp = TcpListener::bind(addr).await?;
         let local_addr = tcp.local_addr()?;
@@ -323,12 +621,29 @@ impl RustlsAxumListener {
                 };
                 let acceptor = acceptor.clone();
                 let tx = tx.clone();
+                let resolver = resolver.clone();
+                let active_conns = active_conns.clone();
                 tokio::spawn(async move {
                     let _ = stream.set_nodelay(true);
                     if let Ok(Ok(tls_stream)) =
                         tokio::time::timeout(Duration::from_secs(3), acceptor.accept(stream)).await
                     {
-                        let _ = tx.send((tls_stream, peer_addr)).await;
+                        if let (Some(res), Some(reg)) = (&resolver, &active_conns) {
+                            let sni = tls_stream
+                                .get_ref()
+                                .1
+                                .server_name()
+                                .map(normalize_hostname_only)
+                                .filter(|s| !s.is_empty());
+                            let info = res.negotiated_info_for_sni(sni.as_deref());
+                            reg.insert(peer_addr, info);
+                        }
+                        let tracked = TrackedTlsStream {
+                            inner: tls_stream,
+                            peer_addr,
+                            registry: active_conns,
+                        };
+                        let _ = tx.send((tracked, peer_addr)).await;
                     }
                 });
             }
@@ -349,7 +664,7 @@ impl Drop for RustlsAxumListener {
 }
 
 impl axum::serve::Listener for RustlsAxumListener {
-    type Io = TlsStream<TcpStream>;
+    type Io = TrackedTlsStream;
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
@@ -404,6 +719,8 @@ struct SessionTicketPayload {
     c2s_key: [u8; 32],
     s2c_key: [u8; 32],
     expires_at_ms: u64,
+    #[serde(default)]
+    app_scope: String,
 }
 
 impl Drop for SessionTicketPayload {
@@ -643,6 +960,10 @@ fn build_sse_aad(session_id: &str, path: &str) -> Vec<u8> {
     format!("HW_ENC_SSE_V1:{session_id}:{path}").into_bytes()
 }
 
+pub type RequestAppScopeResolver =
+    Arc<dyn Fn(&HeaderMap, &Uri) -> Option<String> + Send + Sync>;
+pub type StaticAssetExemptMatcher = Arc<dyn Fn(&HeaderMap, &Uri) -> bool + Send + Sync>;
+
 #[derive(Clone)]
 pub struct PfsEnvelopeState {
     pub platform: String,
@@ -656,6 +977,9 @@ pub struct PfsEnvelopeState {
     replay_windows: Arc<DashMap<String, Mutex<SlidingReplayWindow64>>>,
     pub require_encrypted_payloads: Arc<AtomicBool>,
     nonce_seq: Arc<AtomicU64>,
+    pub active_tls_conns: Arc<DashMap<SocketAddr, NegotiatedTlsConnInfo>>,
+    app_scope_resolver: Arc<RwLock<Option<RequestAppScopeResolver>>>,
+    static_asset_matcher: Arc<RwLock<Option<StaticAssetExemptMatcher>>>,
 }
 
 impl PfsEnvelopeState {
@@ -688,7 +1012,34 @@ impl PfsEnvelopeState {
             replay_windows: Arc::new(DashMap::new()),
             require_encrypted_payloads,
             nonce_seq: Arc::new(AtomicU64::new(1)),
+            active_tls_conns: Arc::new(DashMap::new()),
+            app_scope_resolver: Arc::new(RwLock::new(None)),
+            static_asset_matcher: Arc::new(RwLock::new(None)),
         }
+    }
+
+    pub fn set_app_scope_resolver(&self, resolver: RequestAppScopeResolver) {
+        *self.app_scope_resolver.write() = Some(resolver);
+    }
+
+    pub fn set_static_asset_matcher(&self, matcher: StaticAssetExemptMatcher) {
+        *self.static_asset_matcher.write() = Some(matcher);
+    }
+
+    pub fn is_exempt_static_web_request(&self, headers: &HeaderMap, uri: &Uri) -> bool {
+        if let Some(ref m) = *self.static_asset_matcher.read() {
+            return m(headers, uri);
+        }
+        false
+    }
+
+    pub fn resolve_request_app_scope(&self, headers: &HeaderMap, uri: &Uri) -> String {
+        if let Some(ref res) = *self.app_scope_resolver.read() {
+            if let Some(app_id) = res(headers, uri) {
+                return format!("app:{app_id}");
+            }
+        }
+        heartwood_storage::DEFAULT_PLATFORM_TLS_SLOT.to_string()
     }
 
     pub fn current_node_x509_blake3(&self) -> [u8; 32] {
@@ -970,14 +1321,73 @@ impl PfsEnvelopeState {
     }
 }
 
+/// RFC 9110 §15.5.20 `421 Misdirected Request` check: ensures the HTTP `Host` / `:authority`
+/// header is covered by the X.509 certificate negotiated on this specific TLS connection,
+/// blocking SNI domain-fronting while permitting valid wildcard HTTP/2 connection coalescing!
+pub fn check_tls_host_misdirected(
+    st: &PfsEnvelopeState,
+    peer_addr_opt: Option<SocketAddr>,
+    headers: &HeaderMap,
+    uri: &Uri,
+) -> Option<Response> {
+    let peer_addr = peer_addr_opt?;
+    let conn_info = st.active_tls_conns.get(&peer_addr)?;
+    if conn_info.covered_domains.is_empty() {
+        return None;
+    }
+    let host = extract_request_hostname(headers, uri)?;
+    if conn_info.sni.is_none() && host.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    if !hostname_matches_cert_domains(&host, &conn_info.covered_domains) {
+        return Some(
+            (
+                StatusCode::MISDIRECTED_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "RFC 9110 421 Misdirected Request: HTTP Host '{host}' is not covered by the TLS SNI certificate negotiated on this connection ({:?})",
+                        conn_info.covered_domains
+                    )
+                })),
+            )
+                .into_response(),
+        );
+    }
+    None
+}
+
 pub fn pfs_handshake_router(state: PfsEnvelopeState) -> Router {
     let st_key = state.clone();
     Router::new()
         .route(
             "/auth/v1/pki/handshake",
-            post(move |Json(req): Json<HandshakeRequest>| {
+            post(move |raw_req: Request| {
                 let st = state.clone();
-                async move { handle_pfs_handshake(st, req).await }
+                async move {
+                    let peer_addr_opt = raw_req
+                        .extensions()
+                        .get::<ConnectInfo<SocketAddr>>()
+                        .map(|c| c.0);
+                    let headers = raw_req.headers().clone();
+                    let uri = raw_req.uri().clone();
+                    let Ok(body_bytes) =
+                        axum::body::to_bytes(raw_req.into_body(), 64 * 1024).await
+                    else {
+                        return (
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            Json(serde_json::json!({ "error": "Handshake request too large" })),
+                        )
+                            .into_response();
+                    };
+                    let Ok(req) = serde_json::from_slice::<HandshakeRequest>(&body_bytes) else {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({ "error": "Invalid HandshakeRequest JSON" })),
+                        )
+                            .into_response();
+                    };
+                    handle_pfs_handshake(st, peer_addr_opt, headers, uri, req).await
+                }
             }),
         )
         .route(
@@ -989,7 +1399,16 @@ pub fn pfs_handshake_router(state: PfsEnvelopeState) -> Router {
         )
 }
 
-async fn handle_pfs_handshake(st: PfsEnvelopeState, req: HandshakeRequest) -> Response {
+async fn handle_pfs_handshake(
+    st: PfsEnvelopeState,
+    peer_addr_opt: Option<SocketAddr>,
+    headers: HeaderMap,
+    uri: Uri,
+    req: HandshakeRequest,
+) -> Response {
+    if let Some(misdirected) = check_tls_host_misdirected(&st, peer_addr_opt, &headers, &uri) {
+        return misdirected;
+    }
     if req.client_nonce.trim().is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -1053,6 +1472,7 @@ async fn handle_pfs_handshake(st: PfsEnvelopeState, req: HandshakeRequest) -> Re
             .into_response();
     };
 
+    let app_scope = st.resolve_request_app_scope(&headers, &uri);
     let recipients = st
         .resolve_recipient_ticket_keys(req.pin_to_responder_node)
         .await;
@@ -1061,6 +1481,7 @@ async fn handle_pfs_handshake(st: PfsEnvelopeState, req: HandshakeRequest) -> Re
         c2s_key,
         s2c_key,
         expires_at_ms,
+        app_scope,
     };
     let Ok(ticket_hex) = st.seal_ticket(&ticket_payload, &recipients) else {
         return (
@@ -1070,7 +1491,9 @@ async fn handle_pfs_handshake(st: PfsEnvelopeState, req: HandshakeRequest) -> Re
             .into_response();
     };
 
-    let x509_digest = st.current_node_x509_blake3();
+    let x509_digest = peer_addr_opt
+        .and_then(|addr| st.active_tls_conns.get(&addr).map(|c| c.x509_blake3))
+        .unwrap_or_else(|| st.current_node_x509_blake3());
     let proof_msg = canonical_pki_handshake_proof_bytes(
         &st.platform,
         st.node_id,
@@ -1107,6 +1530,16 @@ pub async fn envelope_encryption_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
+    let peer_addr_opt = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0);
+    if let Some(misdirected) =
+        check_tls_host_misdirected(&st, peer_addr_opt, req.headers(), req.uri())
+    {
+        return misdirected;
+    }
+
     let path = req.uri().path().to_string();
     let method = req.method().as_str().to_string();
 
@@ -1134,7 +1567,9 @@ pub async fn envelope_encryption_middleware(
                 | "/auth/v1/pki/handshake"
                 | "/auth/v1/pki/node-ticket-key"
         ) || path.starts_with("/.well-known/acme-challenge/")
-            || req.method() == axum::http::Method::OPTIONS;
+            || req.method() == axum::http::Method::OPTIONS
+            || (matches!(req.method(), &axum::http::Method::GET | &axum::http::Method::HEAD)
+                && st.is_exempt_static_web_request(req.headers(), req.uri()));
         if !exempt && st.require_encrypted_payloads.load(Ordering::Acquire) {
             return (
                 StatusCode::FORBIDDEN,
@@ -1162,6 +1597,26 @@ pub async fn envelope_encryption_middleware(
             return resp;
         }
     };
+
+    let req_app_scope = st.resolve_request_app_scope(req.headers(), req.uri());
+    let ticket_app_scope = if ticket.app_scope.is_empty() {
+        heartwood_storage::DEFAULT_PLATFORM_TLS_SLOT
+    } else {
+        ticket.app_scope.as_str()
+    };
+    if ticket_app_scope != req_app_scope {
+        let mut resp = (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "error": format!(
+                    "Cross-app PFS session ticket replay rejected: ticket scope '{ticket_app_scope}' cannot access '{req_app_scope}'"
+                )
+            })),
+        )
+            .into_response();
+        resp.extensions_mut().insert(crate::security::PfsAeadTamperStrike);
+        return resp;
+    }
 
     // Enforce cryptographic PFS session-bound signature anti-transplant check!
     if let Some(bound_sid) = req

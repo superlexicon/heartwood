@@ -26,9 +26,9 @@ Every `.hws` file begins with a versioned schema header followed by declarations
 schema <identifier> v<integer>;
 ```
 
-### 2.1 Admin Roles (`role`)
+### 2.1 Admin Roles (`role`) & Side-App Machine Roles (`service_role`)
 
-Declares named operational RBAC roles and fine-grained permission strings (matched exactly or by `<namespace>:*` wildcard; active `"superadmin"` accounts automatically inherit `"*"`):
+Declares named human operational RBAC roles (`role`) and strictly separated machine side-app roles (`service_role`, enforcing `mode: query_only | mutate_only | query_and_mutate` at both compile time and BFT consensus):
 
 ```text
 role kyc_admin {
@@ -39,6 +39,24 @@ role kyc_admin {
         "blobs:write",
         "ops:metrics"
     ]
+}
+
+service_role bi_analytics {
+    mode: query_only
+    query_tables: [Wallet, AccountActivity]
+    stream_tables: [Wallet]
+}
+
+service_role webhook_ingestor {
+    mode: mutate_only
+    permissions: ["webhook:deposit"]
+}
+
+service_role settlement_worker {
+    mode: query_and_mutate
+    query_tables: [Wallet, Account]
+    stream_tables: [Wallet]
+    permissions: ["settlement:credit", "blobs:write", "settlement_worker:decrypt"]
 }
 ```
 
@@ -145,7 +163,7 @@ stream my_wallets -> WalletRealtimeDoc
 
 ```text
 endpoint POST "/api/v1/wallets/debit" {
-    auth: principal                      // or `public`, `admin(role: "kyc_admin")`, `admin(perm: "kyc:approve")`
+    auth: principal                      // or `public`, `admin(role: "kyc_admin")`, `admin(perm: "kyc:approve")`, `service(role: "settlement_worker", perm: "settlement:credit")`
     request {
         wallet_id: UUID,
         amount: BIGINT @validate(range: 1..=10_000_000)
@@ -182,7 +200,8 @@ endpoint POST "/api/v1/wallets/debit" {
 | `x-hw-envelope-sse` | PFS Envelope | Set to `v1` on encrypted SSE streams (`data: {"enc_v1":"<nonce12>:<ct>"}`). |
 | `x-hw-pfs-session` | Auth Binding | Binds `x-hw-signature` (`HW_HWS_PFS_REQ_V1\0` / `HW_HWS_PFS_ADMIN_REQ_V1\0`) strictly to `ticket.session_id`. |
 | `x-hw-principal-id` / `x-hw-key-id` | Principal Auth | Calling principal UUID and device/recovery `key_id`. |
-| `x-hw-admin-id` | Admin Auth | Calling operational/superadmin `admin_id` (`auth: admin(...)` and `/admin/v1/*` operational routes). |
+| `x-hw-admin-id` | Admin Auth | Calling human operational/superadmin `admin_id` (`auth: admin(...)` and `/admin/v1/*` operational routes). |
+| `x-hw-service-id` | Service Auth | Calling machine `ServicePrincipal` ID (`auth: service(...)` and `/service/v1/*`; structurally blocked from `/admin/v1/*`). |
 | `x-hw-nonce` / `x-hw-timestamp-ms` | Replay & Skew | Unique request nonce (single-use on reads/uploads; BFT-idempotent on mutations) + Unix ms (`+-300s`). |
 | `x-hw-signature` | Signature | 128-char hex 64-byte `Ed25519` signature over the canonical `BLAKE3` request digest. |
 | `x-hw-min-lsn` | Consistency | Causal Read-Your-Own-Writes watermark; trailing replicas await `applied_lsn >= min_lsn`. |
@@ -196,6 +215,8 @@ Length-prefixed (`lp(b) = (b.len() as u32).to_le_bytes() || b`) canonical digest
   `BLAKE3("HW_HWS_PFS_REQ_V1\0" || lp(pfs_session_id) || lp("{METHOD} {PATH}") || lp(principal_id) || lp(key_id) || lp(nonce) || timestamp_ms.to_le_bytes() || lp(sign_bytes))`
 - **PFS-Bound Operational Admin Request (`x-hw-pfs-session` present):**
   `BLAKE3("HW_HWS_PFS_ADMIN_REQ_V1\0" || lp(pfs_session_id) || lp("{METHOD} {PATH}") || lp(lowercase(admin_id)) || lp(nonce) || timestamp_ms.to_le_bytes() || lp(sign_bytes))`
+- **PFS-Bound Machine Side-App Service Request (`x-hw-pfs-session` present):**
+  `BLAKE3("HW_HWS_PFS_SERVICE_REQ_V1\0" || lp(pfs_session_id) || lp("{METHOD} {PATH}") || lp(lowercase(service_id)) || lp(nonce) || timestamp_ms.to_le_bytes() || lp(sign_bytes))`
 
 ### 3.3 Built-In Runtime Endpoints
 
@@ -204,6 +225,8 @@ Length-prefixed (`lp(b) = (b.len() as u32).to_le_bytes() || b`) canonical digest
 - `POST /auth/v1/register`, `GET /auth/v1/keys`, `POST /auth/v1/keys/add`, `POST /auth/v1/keys/revoke`
 - `GET /realtime/v1/{stream}` & `POST /realtime/v1/{stream}/ack`
 - `POST /blobs`, `POST /blobs/upload/init`, `PUT /blobs/upload/{id}/{idx}`, `POST /blobs/upload/{id}/complete`, `GET /blobs/{blob_id}`
+- `POST /service/v1/sql/query`, `GET /service/v1/changes/poll`, `GET /service/v1/changes/sse`, `GET /service/v1/changes/cursor`, `POST /service/v1/changes/ack`, `POST /service/v1/e2ee/decrypt-grant`
+- `GET /admin/v1/rbac/service-roles`, `POST /admin/v1/rbac/service-roles/upsert`, `GET /admin/v1/rbac/services`, `POST /admin/v1/rbac/services/upsert`, `POST /admin/v1/rbac/services/revoke`
 
 ---
 
@@ -226,3 +249,38 @@ void hw_core_free_string(char* ptr);
 - **Profile, Wallets & Encrypted SSE:** `get_my_profile`, `update_vault_note`, `create_wallet`, `credit_wallet`, `debit_wallet`, `list_wallets`, `start_wallet_sse`, `poll_wallet_sse`, `ack_wallet_sse`, `stop_wallet_sse`
 - **Authenticated `<= 16 MiB` Chunked Blobs:** `upload_chunked_blob`
 - **Operational `1`-of-Admin & `2`-of-`3` Superadmin Governance:** `admin_login`, `admin_kyc_queue`, `admin_kyc_approve`, `admin_decrypt_account_scope`, `admin_decryption_audit`, `admin_metrics`, `admin_emergency_freeze`, `superadmin_unfreeze_2of3`, `superadmin_rollback_dry_run`, `superadmin_rollback_execute_2of3`
+
+---
+
+## 5. Pure-Rust Side-App Machine SDK (`crates/heartwood-sdk` -> `HeartwoodServiceClient`)
+
+Backend workers, BI/analytics readers, DMZ webhook receivers, and settlement daemons connect over port `443` `X25519` PFS + `Ed25519` (`x-hw-service-id`) using `HeartwoodServiceClient` (zero exposed database/JDBC ports and zero symmetric `HMAC` tokens under `AllOrNothing`):
+
+```rust
+use heartwood_sdk::{HeartwoodServiceClient, HttpMethod, ServiceClientConfig, ServiceIdentity};
+
+let cfg = ServiceClientConfig::new("prod-platform", core_https_urls, pinned_roster_hex)
+    .with_virtual_host_domain("pay.apps.yourdomain.com")
+    .with_consumer_group("settlement-workers-v1");
+let ident = ServiceIdentity::from_seeds("settlement-svc", ed25519_seed32, Some(x25519_seed32));
+let client = HeartwoodServiceClient::connect(cfg, ident).await?;
+
+// 1. AST-sandboxed read-only SELECT automatically P2C-steered onto Elastic Edge-Replicas
+let q = client.sql_query(
+    "SELECT w.id, w.balance, a.bank_iban FROM wallet w INNER JOIN account a ON w.account_id = a.id WHERE w.balance >= $1",
+    serde_json::json!([100_00]),
+    false,
+).await?;
+
+// 2. Compiled .hws `auth: service(...)` atomic BFT mutation + Ed25519-signed `/blobs` upload
+let receipt = client.upload_blob("application/pdf", &pdf_bytes).await?;
+let res = client.call_endpoint_json(
+    HttpMethod::POST,
+    "/service/v1/settlements/credit",
+    None,
+    Some(&serde_json::json!({ "settlement_id": id, "wallet_id": wid, "amount": 800, "receipt_blob": receipt })),
+).await?;
+
+// 3. Durable `_stream_acks` PFS-encrypted SSE changefeed + audited `@e2ee` decryption
+let mut stream = client.subscribe_changes_sse("wallet", None, None).await?;
+```

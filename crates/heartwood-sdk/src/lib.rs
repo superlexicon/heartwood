@@ -4,6 +4,14 @@
 pub mod proto {
     tonic::include_proto!("heartwood.sideapp.v3");
 }
+pub mod service_client;
+
+pub use heartwood_bft::ServiceAccessMode;
+pub use reqwest::Method as HttpMethod;
+pub use service_client::{
+    HeartwoodServiceClient, ServiceChangesPollOutcome, ServiceClientConfig, ServiceDurableCursor,
+    ServiceIdentity, ServiceSqlQueryOutcome,
+};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};

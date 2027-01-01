@@ -360,12 +360,21 @@ impl AcmeChallengeRecord {
     }
 }
 
+pub const DEFAULT_PLATFORM_TLS_SLOT: &str = "_platform";
+pub const DEFAULT_ONLINE_ROLLBACK_MAX_EVENTS: u64 = 50_000;
+
+fn default_tls_cert_slot_id() -> String {
+    DEFAULT_PLATFORM_TLS_SLOT.to_string()
+}
+
 /// Replicated WebPKI TLS certificate bundle (`SPACE_TLS_CERTIFICATES`) whose private key is
 /// `ChaCha20-Poly1305`-encrypted under a random 32-byte `cert_dek` and sealed per-node via
 /// birational `Ed25519 -> X25519` keyboxes (`wrapped_cert_deks`), ensuring zero plaintext private
 /// key bytes ever appear in BFT vertices, WAL, `.hwd` pages, or forensic exports!
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedClusterTlsBundle {
+    #[serde(default = "default_tls_cert_slot_id")]
+    pub cert_slot_id: String,
     pub bundle_epoch: u64,
     pub domains: Vec<String>,
     pub cert_chain_pem: String,
@@ -425,6 +434,11 @@ pub fn canonical_acme_remove_proof_bytes(challenge_id: &str, validator_node_id: 
 pub fn canonical_cluster_tls_bundle_proof_bytes(bundle: &PersistedClusterTlsBundle) -> Vec<u8> {
     let mut h = blake3::Hasher::new();
     h.update(b"HW_CLUSTER_TLS_BUNDLE_V1\0");
+    if !bundle.cert_slot_id.is_empty() && bundle.cert_slot_id != DEFAULT_PLATFORM_TLS_SLOT {
+        h.update(b"SLOT:");
+        h.update(&(bundle.cert_slot_id.len() as u32).to_le_bytes());
+        h.update(bundle.cert_slot_id.as_bytes());
+    }
     h.update(&bundle.bundle_epoch.to_le_bytes());
     h.update(&(bundle.domains.len() as u32).to_le_bytes());
     for d in &bundle.domains {
@@ -443,6 +457,55 @@ pub fn canonical_cluster_tls_bundle_proof_bytes(bundle: &PersistedClusterTlsBund
     h.update(&bundle.not_after_ms.to_le_bytes());
     h.update(&bundle.renew_after_ms.to_le_bytes());
     h.finalize().as_bytes().to_vec()
+}
+
+// =============================================================================
+// Multi-App Virtual Hosting (`SPACE_HOSTED_APPS`) & `BLAKE3` Static Web Bundles
+// =============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaticAssetEntry {
+    pub content_type: String,
+    pub size_bytes: u64,
+    pub blake3_hex: String,
+    pub cache_control: String,
+    pub blob_manifest: BlobManifestRef,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaticWebBundleManifest {
+    pub release_epoch: u64,
+    /// Normalized URL path (e.g. `"/index.html"`, `"/app.wasm"`) -> `BLAKE3`-verified asset entry.
+    pub files: BTreeMap<String, StaticAssetEntry>,
+    /// Optional SPA fallback path (e.g. `Some("/index.html")`) for client-side routes.
+    pub spa_fallback_path: Option<String>,
+    pub content_security_policy: Option<String>,
+    pub published_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedHostedAppRecord {
+    pub app_id: String,
+    pub app_slot_id: u16,
+    pub display_name: String,
+    pub domains: Vec<String>,
+    pub hws_source: String,
+    pub schema_epoch: u64,
+    /// When `true`, Platform Superadmins can manage quotas, suspension, or retirement,
+    /// but can NEVER replace the app's `M_app`-of-`N_app` Superadmin keys.
+    pub sovereign_governance: bool,
+    pub suspended: bool,
+    pub max_rps_quota: Option<u32>,
+    pub allowed_cors_origins: Vec<String>,
+    pub app_superadmin_threshold: usize,
+    pub app_superadmin_pubkeys: Vec<[u8; 32]>,
+    pub app_superadmin_epoch: u64,
+    pub allow_superadmin_key_reset: bool,
+    pub require_encrypted_payloads: bool,
+    pub online_rollback_max_events: u64,
+    pub static_web_bundle: Option<StaticWebBundleManifest>,
+    pub created_at_lsn: u64,
+    pub updated_at_lsn: u64,
 }
 
 /// Deterministic command replicated through Mysticeti-BFT waves and applied sequentially.
@@ -537,6 +600,37 @@ pub enum CmdPayload {
     RevokeAdminAccount {
         cert_bytes: Vec<u8>,
     },
+    /// `M`-of-`N` superadmin-certified creation/update of a dedicated non-human Side-App `service_role`
+    /// (`query_only` | `mutate_only` | `query_and_mutate`) in `SPACE_SERVICE_ROLES`.
+    UpsertServiceRole {
+        cert_bytes: Vec<u8>,
+    },
+    /// `M`-of-`N` superadmin-certified onboarding/update of a non-human `ServicePrincipal` Side-App
+    /// account in `SPACE_SERVICE_ACCOUNTS` (strictly isolated from human `/admin/v1/*` and `superadmin`).
+    UpsertServiceAccount {
+        cert_bytes: Vec<u8>,
+    },
+    /// `M`-of-`N` superadmin-certified revocation of a `ServicePrincipal` Side-App account.
+    RevokeServiceAccount {
+        cert_bytes: Vec<u8>,
+    },
+    /// Audited `@e2ee` decryption grant requested by an explicitly authorized `ServicePrincipal`
+    /// (`max_decrypt_grants_per_min > 0`, off by default for Side Apps!), guarded by its own
+    /// consensus decryption-velocity circuit breaker!
+    RequestServiceDecryptionGrant {
+        service_id: String,
+        target_principal_id: String,
+        scope_id: String,
+        reason: String,
+        nonce: String,
+        timestamp_ms: u64,
+        req_bytes: Vec<u8>,
+        service_sig: Vec<u8>,
+        #[serde(default)]
+        allowed_roles: Vec<String>,
+        #[serde(default)]
+        pfs_session_id: Option<String>,
+    },
     /// `1`-of-any-authorized-admin (`kyc_admin` or `superadmin`) audited request to retrieve a user's
     /// wrapped `@e2ee` scope key, protected by a consensus decryption-velocity circuit breaker!
     RequestDecryptionGrant {
@@ -620,6 +714,33 @@ pub enum CmdPayload {
     UpsertClusterTlsBundle {
         bundle: PersistedClusterTlsBundle,
         validator_sig: Vec<u8>,
+    },
+    /// Tier-1 Platform `M_plat`-of-`N_plat` Superadmin deployment of a new isolated virtual-hosted
+    /// `.hws` application (`data/apps/<app_id>/`) with PoP-verified `M_app`-of-`N_app` App Superadmins.
+    DeployHostedApp {
+        cert_bytes: Vec<u8>,
+    },
+    /// Tier-1 Platform `M_plat`-of-`N_plat` Superadmin lifecycle management (`Suspend`, `Resume`,
+    /// `UpdateQuotaAndDomains`, `RetireAndZeroWipe`, or non-sovereign `RecoverAppSuperadmins`).
+    ManageHostedAppLifecycle {
+        cert_bytes: Vec<u8>,
+    },
+    /// Tier-2 Per-App `M_app`-of-`N_app` Superadmin zero-downtime live `.hws` schema upgrade.
+    UpgradeHostedAppSchema {
+        app_id: String,
+        cert_bytes: Vec<u8>,
+    },
+    /// Tier-2 Per-App `M_app`-of-`N_app` Superadmin atomic `BLAKE3` Static Web/WASM Bundle publish.
+    PublishHostedAppStaticBundle {
+        app_id: String,
+        cert_bytes: Vec<u8>,
+    },
+    /// Routes a deterministic mutation, RBAC update, or surgical rollback exclusively into
+    /// `app_id`'s isolated `HeartwoodDatabase` vault (`data/apps/<app_id>/`).
+    ScopedAppCommand {
+        app_id: String,
+        inner_idempotency_key: String,
+        inner_payload: Box<CmdPayload>,
     },
 }
 
@@ -710,6 +831,12 @@ pub enum CmdOutcome {
     AcmeTlsUpdated {
         lsn: u64,
         bundle_epoch: u64,
+    },
+    HostedAppUpdated {
+        lsn: u64,
+        app_id: String,
+        action: String,
+        app_lsn: u64,
     },
     Rejected {
         code: RejectCode,

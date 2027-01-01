@@ -5,7 +5,9 @@ pub mod autoscale;
 pub mod envelope;
 pub mod genesis;
 pub mod hws_runtime;
+pub mod multi_app;
 pub mod security;
+pub mod service_api;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -41,11 +43,24 @@ use uuid::Uuid;
 
 pub use heartwood_bft::{
     AccountFreezeCert, AckMode as WriteAckMode, AutoscaleLeaseCert, CertifiedSuperadminSpec,
-    DestructiveDdlCert, GovernanceAuthority, KeyResetCert, NodeRole, NodeSigningIdentity,
-    PeerNode as ClusterPeer, RevokeAdminAccountCert, RollbackCert, RollbackMultisigPolicy,
-    RotateNodeDekCert, RotateSuperadminsCert, RuntimePolicyCert, UpsertAdminAccountCert,
-    UpsertAdminRoleCert, canonical_admin_account_pop_bytes, encode_multisig_approvals,
+    DeployHostedAppCert, DestructiveDdlCert, GovernanceAuthority, HostedAppLifecycleCert,
+    HostedAppLifecycleOp, KeyResetCert, NodeRole, NodeSigningIdentity, PeerNode as ClusterPeer,
+    PublishHostedAppStaticBundleCert, RevokeAdminAccountCert, RevokeServiceAccountCert,
+    RollbackCert, RollbackMultisigPolicy, RotateNodeDekCert, RotateSuperadminsCert,
+    RuntimePolicyCert, ServiceAccessMode, UpgradeHostedAppSchemaCert, UpsertAdminAccountCert,
+    UpsertAdminRoleCert, UpsertServiceAccountCert, UpsertServiceRoleCert, app_scoped_platform_id,
+    canonical_account_freeze_bytes, canonical_admin_account_pop_bytes,
+    canonical_app_superadmin_pop_bytes, canonical_deploy_hosted_app_bytes,
+    canonical_hosted_app_lifecycle_bytes, canonical_publish_hosted_app_static_bundle_bytes,
+    canonical_revoke_admin_account_bytes, canonical_revoke_service_account_bytes,
+    canonical_rollback_cert_bytes, canonical_service_account_pop_bytes,
+    canonical_upgrade_hosted_app_schema_bytes, canonical_upsert_admin_account_bytes,
+    canonical_upsert_admin_role_bytes, canonical_upsert_service_account_bytes,
+    canonical_upsert_service_role_bytes, encode_multisig_approvals,
     validate_multi_provider_diversity,
+};
+pub use multi_app::{
+    HDR_APP_ID, HDR_ASSET_BLAKE3, HostedAppInstance, MultiAppPlatformManager,
 };
 pub use acme::{
     AcmeClusterOptions, DEFAULT_EC2_IMDS_ENDPOINT, DEFAULT_ROUTE53_ENDPOINT,
@@ -73,9 +88,11 @@ pub use heartwood_sql::{QueryResultSet, SqlParams};
 pub use heartwood_schema;
 pub use heartwood_storage::{
     AcmeChallengeKind, AcmeChallengeRecord, AdminAccountRecord, AdminRoleRecord, AutoscaleAction,
-    AutoscaleLeaseRecord, AutoscalePolicyConfig, ChangeEvent as EventDoc, DecryptionAuditRecord,
-    NodeLoadSample, PersistedAutoscaleState, PersistedClusterTlsBundle, PrincipalScopeGrantRecord,
-    RejectCode as DomainRejectCode, SecurityThreatRecord, StandbyHostSpec, ThreatEnforcementAction,
+    AutoscaleLeaseRecord, AutoscalePolicyConfig, ChangeEvent as EventDoc,
+    DEFAULT_ONLINE_ROLLBACK_MAX_EVENTS, DEFAULT_PLATFORM_TLS_SLOT, DecryptionAuditRecord,
+    NodeLoadSample, PersistedAutoscaleState, PersistedClusterTlsBundle, PersistedHostedAppRecord,
+    PrincipalScopeGrantRecord, RejectCode as DomainRejectCode, SecurityThreatRecord,
+    StandbyHostSpec, StaticAssetEntry, StaticWebBundleManifest, ThreatEnforcementAction,
 };
 pub use genesis::{
     ClusterGenesisConfig, GenesisDurability, GenesisError, GenesisGovernance, GenesisNetwork,
@@ -164,12 +181,73 @@ impl IntoResponse for FrameworkError {
 #[derive(Clone)]
 pub struct AppContext {
     platform_name: String,
+    scoped_app_id: Option<String>,
+    app_db_override: Option<HeartwoodDatabase>,
     bft: Arc<MysticetiNode>,
     blobs: BlobVault,
     gateway: SideAppGateway,
 }
 
 impl AppContext {
+    pub fn for_hosted_app(&self, app_id: String, app_db: HeartwoodDatabase) -> Self {
+        Self {
+            platform_name: self.platform_name.clone(),
+            scoped_app_id: Some(app_id),
+            app_db_override: Some(app_db),
+            bft: Arc::clone(&self.bft),
+            blobs: self.blobs.clone(),
+            gateway: self.gateway.clone(),
+        }
+    }
+
+    pub fn scoped_app_id(&self) -> Option<&str> {
+        self.scoped_app_id.as_deref()
+    }
+
+    pub fn check_gov_nonce_scope(&self, nonce: &str) -> Result<(), String> {
+        match &self.scoped_app_id {
+            Some(app_id) => {
+                let prefix = format!("app:{app_id}:");
+                if !nonce.starts_with(&prefix) {
+                    return Err(format!(
+                        "Cross-app governance replay rejected: cert nonce for app '{app_id}' must start with '{prefix}'"
+                    ));
+                }
+                Ok(())
+            }
+            None => {
+                if nonce.starts_with("app:") {
+                    return Err(
+                        "Hosted-app governance certificate cannot be replayed on Tier-1 Platform governance"
+                            .into(),
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub async fn submit_scoped_cmd(
+        &self,
+        cmd: StateMachineCmd,
+    ) -> Result<CmdOutcome, ConsensusError> {
+        match &self.scoped_app_id {
+            None => self.bft.submit_write(cmd).await,
+            Some(app_id) => {
+                self.bft
+                    .submit_write(StateMachineCmd {
+                        idempotency_key: format!("app:{app_id}:{}", cmd.idempotency_key),
+                        payload: CmdPayload::ScopedAppCommand {
+                            app_id: app_id.clone(),
+                            inner_idempotency_key: cmd.idempotency_key,
+                            inner_payload: Box::new(cmd.payload),
+                        },
+                    })
+                    .await
+            }
+        }
+    }
+
     pub fn platform_name(&self) -> &str {
         &self.platform_name
     }
@@ -191,7 +269,9 @@ impl AppContext {
     }
 
     pub fn db(&self) -> &HeartwoodDatabase {
-        self.bft.db()
+        self.app_db_override
+            .as_ref()
+            .unwrap_or_else(|| self.bft.db())
     }
 
     /// Issues a scoped capability token for a stateless Side App connecting to this Heartwood cluster.
@@ -246,8 +326,7 @@ impl AppContext {
         base_read_lsn: Option<u64>,
     ) -> Result<WriteReceipt, FrameworkError> {
         let outcome = self
-            .bft
-            .submit_write(StateMachineCmd {
+            .submit_scoped_cmd(StateMachineCmd {
                 idempotency_key,
                 payload: CmdPayload::SqlMutation {
                     sql: sql.to_string(),
@@ -303,8 +382,7 @@ impl AppContext {
         match mode {
             ReadMode::LocalFast => {}
             ReadMode::SessionCausal(min_lsn) => {
-                self.bft
-                    .db()
+                self.db()
                     .wait_for_lsn(min_lsn, Duration::from_secs(3))
                     .await
                     .map_err(|e| FrameworkError::Unavailable(e.to_string()))?;
@@ -316,8 +394,7 @@ impl AppContext {
                     .map_err(map_consensus_err)?;
             }
         }
-        self.bft
-            .db()
+        self.db()
             .query_sql_async(sql, &params)
             .await
             .map_err(|e| FrameworkError::BadRequest(e.to_string()))
@@ -361,14 +438,16 @@ impl AppContext {
         current_hlc_ts: u64,
     ) -> Result<Vec<HistoryArchiveSegment>, FrameworkError> {
         let prepared = self
-            .bft
             .db()
             .prepare_worm_archive_commands(current_hlc_ts)
             .await
             .map_err(|e| FrameworkError::Unavailable(e.to_string()))?;
         let mut archived = Vec::with_capacity(prepared.len());
         for (seg, cmd) in prepared {
-            let _ = self.bft.submit_write(cmd).await.map_err(map_consensus_err)?;
+            let _ = self
+                .submit_scoped_cmd(cmd)
+                .await
+                .map_err(map_consensus_err)?;
             archived.push(seg);
         }
         Ok(archived)
@@ -382,8 +461,7 @@ impl AppContext {
     ) -> Result<(u64, String), FrameworkError> {
         let doc_id = doc_id.into();
         let outcome = self
-            .bft
-            .submit_write(StateMachineCmd {
+            .submit_scoped_cmd(StateMachineCmd {
                 idempotency_key: Uuid::now_v7().to_string(),
                 payload: CmdPayload::NoSqlPut {
                     collection: collection.to_string(),
@@ -410,7 +488,6 @@ impl AppContext {
     ) -> Result<Option<serde_json::Value>, FrameworkError> {
         if let ReadMode::SessionCausal(min_lsn) = mode {
             let _ = self
-                .bft
                 .db()
                 .wait_for_lsn(min_lsn, Duration::from_secs(2))
                 .await;
@@ -421,7 +498,6 @@ impl AppContext {
                 .map_err(map_consensus_err)?;
         }
         let (_, doc) = self
-            .bft
             .db()
             .get_nosql_doc(collection, doc_id)
             .map_err(|e| FrameworkError::BadRequest(e.to_string()))?;
@@ -442,8 +518,7 @@ impl AppContext {
         since_lsn: u64,
         filter_sql: Option<&str>,
     ) -> Result<Pin<Box<dyn Stream<Item = ChangeEvent> + Send>>, FrameworkError> {
-        self.bft
-            .db()
+        self.db()
             .watch_changes_filtered(target, since_lsn, filter_sql)
             .map_err(|e| FrameworkError::BadRequest(e.to_string()))
     }
@@ -1024,6 +1099,8 @@ impl HeartwoodApp {
 
         let ctx = AppContext {
             platform_name: self.platform_name.clone(),
+            scoped_app_id: None,
+            app_db_override: None,
             bft: Arc::clone(&bft),
             blobs: blobs.clone(),
             gateway: gateway.clone(),
@@ -1055,12 +1132,6 @@ impl HeartwoodApp {
         }
         let threat_promoter_task =
             Some(sec_state.spawn_preemptive_threat_promoter(Arc::clone(&bft)));
-        let autoscale_task = Some(autoscale::spawn_autoscale_daemon(
-            self.platform_name.clone(),
-            Arc::clone(&bft),
-            sec_state.clone(),
-            self.autoscale_opts.clone(),
-        ));
         let required_e2ee_scopes = self
             .hws_schema
             .as_ref()
@@ -1082,14 +1153,18 @@ impl HeartwoodApp {
             (None, Router::new())
         };
 
+        let is_all_or_nothing = self.security_profile == genesis::SecurityProfile::AllOrNothing;
         let http_blobs = if self.require_authenticated_blob_uploads {
-            blobs.with_upload_authenticator(Arc::new(HeartwoodBlobUploadAuthenticator {
-                db: bft.db().clone(),
-                hws_rt: hws_rt_opt,
-                cap_authority,
-            }))
-        } else {
             blobs
+                .clone()
+                .with_upload_authenticator(Arc::new(HeartwoodBlobUploadAuthenticator {
+                    db: bft.db().clone(),
+                    hws_rt: hws_rt_opt,
+                    cap_authority: cap_authority.clone(),
+                    allow_legacy_hmac_sideapp_tokens: !is_all_or_nothing,
+                }))
+        } else {
+            blobs.clone()
         };
 
         bft.db()
@@ -1100,6 +1175,8 @@ impl HeartwoodApp {
                 sec_state: sec_state.clone(),
                 allow_key_reset: Arc::clone(&allow_key_reset_flag),
                 require_encrypted_payloads: Arc::clone(&req_enc_flag),
+                scoped_app: None,
+                expected_platform_scope: None,
             }));
 
         let bft_health = Arc::clone(&bft);
@@ -1121,23 +1198,42 @@ impl HeartwoodApp {
         let tls_resolver_opt = if self.public_enable_tls {
             let res = envelope::DynamicTlsCertResolver::from_initial_identity(&cfg.identity)?;
             res.bind_runtime(bft.db().clone(), pfs_state.clone());
-            // Apply any persisted/streamed BFT TLS bundle synchronously BEFORE opening the TCP listener!
-            if let Some(bundle) = bft.db().latest_cluster_tls_bundle() {
-                let _ = acme::unseal_and_apply_tls_bundle_for_node(
-                    &bundle,
-                    bft.node_id(),
-                    bft.node_x25519_secret_bytes(),
-                    &res,
-                );
-            }
+            // Apply all persisted/streamed BFT TLS bundles synchronously BEFORE opening the TCP listener!
+            acme::sync_all_tls_bundles_for_node(&bft, &res);
             Some(res)
         } else {
             None
         };
+        let autoscale_task = Some(autoscale::spawn_autoscale_daemon(
+            self.platform_name.clone(),
+            Arc::clone(&bft),
+            sec_state.clone(),
+            self.autoscale_opts.clone(),
+            tls_resolver_opt.clone(),
+        ));
         let acme_manual_trigger = self
             .acme_opts
             .as_ref()
             .map(|_| Arc::new(tokio::sync::Notify::new()));
+
+        let multi_app_mgr = multi_app::MultiAppPlatformManager::new_and_restore(
+            self.platform_name.clone(),
+            cfg.node_id,
+            cfg.data_dir.clone(),
+            cfg.disk_encryption_key,
+            secret_bytes.to_vec(),
+            self.require_authenticated_blob_uploads,
+            bft.db().clone(),
+            Arc::clone(&bft),
+            ctx.clone(),
+            blobs,
+            cap_authority,
+            pfs_state.clone(),
+            sec_state.clone(),
+            Arc::clone(&live_policy),
+            tls_resolver_opt.clone(),
+            acme_manual_trigger.clone(),
+        )?;
 
         let ops_router = Router::new()
             .route(
@@ -1192,7 +1288,7 @@ impl HeartwoodApp {
                 ctx.clone(),
                 bft.db().clone(),
                 Arc::clone(&live_policy),
-                required_e2ee_scopes,
+                required_e2ee_scopes.clone(),
             ))
             .merge(security::key_reset_admin_router(
                 ctx.clone(),
@@ -1208,10 +1304,17 @@ impl HeartwoodApp {
                 bft.db().clone(),
                 tls_resolver_opt.clone(),
                 acme_manual_trigger.clone(),
-            ));
+            ))
+            .merge(multi_app_mgr.platform_apps_router());
+
+        let sideapp_routes = if is_all_or_nothing {
+            service_api::all_or_nothing_sideapp_lockdown_router()
+        } else {
+            gateway.http_router()
+        };
 
         let api_routes = Router::new()
-            .nest("/sideapp/v1", gateway.http_router())
+            .nest("/sideapp/v1", sideapp_routes)
             .merge(envelope::pfs_handshake_router(pfs_state.clone()))
             .merge(acme::acme_public_router(bft.db().clone()))
             .merge(autoscale::autoscale_public_router(
@@ -1219,6 +1322,11 @@ impl HeartwoodApp {
                 Arc::clone(&bft),
             ))
             .merge(ops_router)
+            .merge(service_api::service_v1_router(
+                ctx.clone(),
+                bft.db().clone(),
+                required_e2ee_scopes,
+            ))
             .merge(hws_routes)
             .merge(app_routes)
             // Halt-free `1 MiB` JSON/API request body cap; larger files stream via `/blobs` chunks (`<= 2 MiB`/chunk)!
@@ -1274,7 +1382,11 @@ impl HeartwoodApp {
 
         let full_router = full_router
             .layer(axum::middleware::from_fn_with_state(
-                pfs_state,
+                Arc::clone(&multi_app_mgr),
+                multi_app::virtual_host_router_middleware,
+            ))
+            .layer(axum::middleware::from_fn_with_state(
+                pfs_state.clone(),
                 envelope::envelope_encryption_middleware,
             ))
             .layer(axum::middleware::from_fn_with_state(
@@ -1286,8 +1398,14 @@ impl HeartwoodApp {
             let resolver = tls_resolver_opt
                 .clone()
                 .expect("tls_resolver_opt initialized when public_enable_tls == true");
-            let tls_cfg = envelope::build_dynamic_rustls_server_config(resolver, true)?;
-            let tls_listener = envelope::RustlsAxumListener::bind(cfg.http_listen, tls_cfg).await?;
+            let tls_cfg = envelope::build_dynamic_rustls_server_config(Arc::clone(&resolver), true)?;
+            let tls_listener = envelope::RustlsAxumListener::bind_with_sni_tracker(
+                cfg.http_listen,
+                tls_cfg,
+                Some(resolver),
+                Some(Arc::clone(&pfs_state.active_tls_conns)),
+            )
+            .await?;
             let bound = axum::serve::Listener::local_addr(&tls_listener)?;
             let (stop_tx, stop_rx) = oneshot::channel::<()>();
             let task = tokio::spawn(async move {
@@ -1449,6 +1567,7 @@ impl HeartwoodApp {
             });
         }
 
+        let archiver_mgr = Arc::clone(&multi_app_mgr);
         let archiver_task = self.worm_compaction_interval.map(|interval| {
             let ctx_arch = ctx.clone();
             let bft_arch = Arc::clone(&bft);
@@ -1470,6 +1589,7 @@ impl HeartwoodApp {
                     for ts_cmd in ctx_arch.db().prepare_timeseries_retention_commands(now_ms) {
                         let _ = ctx_arch.bft.submit_write(ts_cmd).await;
                     }
+                    archiver_mgr.run_periodic_maintenance(now_ms).await;
                     let _ = ctx_arch.blobs().repair_local_replica_chunks().await;
                 }
             })
@@ -1632,10 +1752,11 @@ fn render_prometheus_metrics(platform: &str, bft: &MysticetiNode) -> String {
     )
 }
 
-struct HeartwoodBlobUploadAuthenticator {
-    db: HeartwoodDatabase,
-    hws_rt: Option<Arc<hws_runtime::HwsRuntime>>,
-    cap_authority: CapabilityTokenAuthority,
+pub(crate) struct HeartwoodBlobUploadAuthenticator {
+    pub(crate) db: HeartwoodDatabase,
+    pub(crate) hws_rt: Option<Arc<hws_runtime::HwsRuntime>>,
+    pub(crate) cap_authority: CapabilityTokenAuthority,
+    pub(crate) allow_legacy_hmac_sideapp_tokens: bool,
 }
 
 impl BlobUploadAuthenticator for HeartwoodBlobUploadAuthenticator {
@@ -1660,7 +1781,7 @@ impl BlobUploadAuthenticator for HeartwoodBlobUploadAuthenticator {
                 return Ok(format!("principal:{pid}"));
             }
 
-            // 2. `Ed25519`-signed Operational / Superadmin (`x-hw-admin-id`)
+            // 2a. `Ed25519`-signed Human Operational / Superadmin (`x-hw-admin-id`)
             if headers.contains_key("x-hw-admin-id") {
                 let (admin, _, _, _) = security::verify_signed_admin_headers(
                     &self.db,
@@ -1690,11 +1811,32 @@ impl BlobUploadAuthenticator for HeartwoodBlobUploadAuthenticator {
                 return Ok(format!("admin:{}", admin.admin_id));
             }
 
-            // 3. Scoped Side-App Capability Bearer Token (`Authorization: Bearer <token>`)
+            // 2b. `Ed25519`-signed Machine Side-App `ServicePrincipal` (`x-hw-service-id`)
+            if headers.contains_key(security::HDR_SERVICE_ID) {
+                let (svc, _, _, _) = security::verify_signed_service_headers(
+                    &self.db,
+                    endpoint_id,
+                    headers,
+                    sign_bytes,
+                    Some(true),
+                    &[],
+                    &["blobs:write".to_string()],
+                )?;
+                return Ok(format!("service:{}", svc.service_id));
+            }
+
+            // 3. Legacy Scoped Side-App Capability Bearer Token (`Authorization: Bearer <token>`)
+            //    STRICTLY FORBIDDEN under `SecurityProfile::AllOrNothing` and on virtual-hosted apps!
             if let Some(authz) = headers
                 .get(axum::http::header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok())
             {
+                if !self.allow_legacy_hmac_sideapp_tokens {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "Legacy symmetric-HMAC Side-App capability tokens are disabled under AllOrNothing security; sign /blobs uploads with Ed25519 service headers (x-hw-service-id)".into(),
+                    ));
+                }
                 let claims = self
                     .cap_authority
                     .verify_token(authz)
@@ -1713,7 +1855,119 @@ impl BlobUploadAuthenticator for HeartwoodBlobUploadAuthenticator {
 
             Err((
                 StatusCode::UNAUTHORIZED,
-                "Authenticated /blobs uploads require Ed25519-signed principal/admin headers"
+                "Authenticated /blobs uploads require Ed25519-signed principal/admin/service headers"
+                    .into(),
+            ))
+        })
+    }
+
+    fn authenticate_download<'a>(
+        &'a self,
+        endpoint_id: &'a str,
+        headers: &'a HeaderMap,
+        sign_bytes: &'a [u8],
+    ) -> heartwood_blobs::BoxChunkFuture<'a, Result<String, (StatusCode, String)>> {
+        Box::pin(async move {
+            if headers.contains_key("x-hw-principal-id") {
+                let Some(ref rt) = self.hws_rt else {
+                    return Err((
+                        StatusCode::UNAUTHORIZED,
+                        "No .hws principal schema configured for principal blob reads".into(),
+                    ));
+                };
+                let pid = rt
+                    .authenticate_principal_upload(endpoint_id, headers, sign_bytes)
+                    .await?;
+                return Ok(format!("principal:{pid}"));
+            }
+
+            if headers.contains_key("x-hw-admin-id") {
+                let (admin, _, _, _) = security::verify_signed_admin_headers(
+                    &self.db,
+                    endpoint_id,
+                    headers,
+                    sign_bytes,
+                    &[],
+                    &[],
+                )?;
+                let snap = self.db.storage().latest_snapshot();
+                let roles_map = HeartwoodDatabase::read_all_admin_roles_on(&*snap, None);
+                let allowed = admin.is_superadmin()
+                    || admin.has_permission(&roles_map, "blobs:read")
+                    || admin.has_permission(&roles_map, "blobs:write")
+                    || admin.has_permission(&roles_map, "kyc:read")
+                    || admin
+                        .roles
+                        .iter()
+                        .any(|r| r.eq_ignore_ascii_case("kyc_admin"));
+                if !allowed {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        format!(
+                            "Admin '{}' lacks 'blobs:read' permission for /blobs download",
+                            admin.admin_id
+                        ),
+                    ));
+                }
+                return Ok(format!("admin:{}", admin.admin_id));
+            }
+
+            if headers.contains_key(security::HDR_SERVICE_ID) {
+                let (svc, _, _, _) = security::verify_signed_service_headers(
+                    &self.db,
+                    endpoint_id,
+                    headers,
+                    sign_bytes,
+                    None,
+                    &[],
+                    &[],
+                )?;
+                let snap = self.db.storage().latest_snapshot();
+                let roles_map = HeartwoodDatabase::read_all_service_roles_on(&*snap, None);
+                let can_read = svc.effective_mode(&roles_map).allows_queries_and_streams()
+                    || svc.has_permission(&roles_map, "blobs:read")
+                    || svc.has_permission(&roles_map, "blobs:write");
+                if !can_read {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        format!(
+                            "ServicePrincipal '{}' lacks query access or 'blobs:read' permission for /blobs download",
+                            svc.service_id
+                        ),
+                    ));
+                }
+                return Ok(format!("service:{}", svc.service_id));
+            }
+
+            if let Some(authz) = headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+            {
+                if !self.allow_legacy_hmac_sideapp_tokens {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "Legacy symmetric-HMAC Side-App capability tokens are disabled under AllOrNothing security; sign /blobs downloads with Ed25519 headers".into(),
+                    ));
+                }
+                let claims = self
+                    .cap_authority
+                    .verify_token(authz)
+                    .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?;
+                if !claims.allows("blobs", "read") && !claims.allows("blobs", "write") {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        format!(
+                            "Side-App '{}' lacks 'blobs:read' capability",
+                            claims.service_name
+                        ),
+                    ));
+                }
+                return Ok(format!("sideapp:{}", claims.service_name));
+            }
+
+            Err((
+                StatusCode::UNAUTHORIZED,
+                "Authenticated Ed25519 signature or signed URL is required for /blobs downloads"
                     .into(),
             ))
         })

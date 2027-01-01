@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::{
-    HwsAuth, HwsCompiledSchema, HwsError, HwsHistoryPolicy, HwsProjectionItem, HwsRole, HwsSchema,
-    HwsTable, HwsType, to_snake_case,
+    HwsAuth, HwsCompiledSchema, HwsEndpointBody, HwsError, HwsHistoryPolicy, HwsProjectionItem,
+    HwsRole, HwsSchema, HwsServiceRole, HwsTable, HwsType, ServiceAccessMode, to_snake_case,
 };
 use crate::e2ee::{ROLE_SUPERADMIN, canonical_e2ee_scope_id};
 use crate::parser::parse_hws;
@@ -100,6 +100,118 @@ pub fn compile_schema_ast(schema: HwsSchema) -> Result<HwsCompiledSchema, HwsErr
         entity_by_sql_name.insert(t.sql_table_name.clone(), t.clone());
     }
 
+    // Validate dedicated machine `service_role` declarations (strictly disjoint from human `role` & `superadmin`!)
+    let mut service_role_by_name: BTreeMap<String, HwsServiceRole> = BTreeMap::new();
+    for sr in &schema.service_roles {
+        let key = sr.name.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return Err(HwsError::Validation(
+                "service_role name must be non-empty".into(),
+            ));
+        }
+        if key == ROLE_SUPERADMIN {
+            return Err(HwsError::Validation(
+                "service_role cannot be named 'superadmin'".into(),
+            ));
+        }
+        if role_by_name.contains_key(&key) {
+            return Err(HwsError::Validation(format!(
+                "service_role '{}' collides with human admin role of the same name",
+                sr.name
+            )));
+        }
+        if service_role_by_name.contains_key(&key) {
+            return Err(HwsError::Validation(format!(
+                "Duplicate service_role declaration '{}'",
+                sr.name
+            )));
+        }
+        if sr.mode == ServiceAccessMode::MutateOnly
+            && (!sr.query_tables.is_empty() || !sr.stream_tables.is_empty())
+        {
+            return Err(HwsError::Validation(format!(
+                "service_role '{}' has mode: mutate_only and cannot declare query_tables or stream_tables",
+                sr.name
+            )));
+        }
+        if sr.mode == ServiceAccessMode::QueryOnly && !sr.permissions.is_empty() {
+            let has_mutation_perm = sr.permissions.iter().any(|p| {
+                !p.starts_with("sql:read_redacted:")
+                    && !p.starts_with("e2ee:decrypt:")
+                    && !p.ends_with(":decrypt")
+            });
+            if has_mutation_perm {
+                return Err(HwsError::Validation(format!(
+                    "service_role '{}' has mode: query_only and cannot declare mutation/blob permissions {:?}",
+                    sr.name, sr.permissions
+                )));
+            }
+        }
+
+        let mut normalized_q = Vec::with_capacity(sr.query_tables.len());
+        for qt in &sr.query_tables {
+            let low = qt.trim().to_ascii_lowercase();
+            if low == "*" {
+                normalized_q.push("*".to_string());
+                continue;
+            }
+            let base = low.strip_suffix("_history").unwrap_or(low.as_str());
+            let Some(tbl) = entity_by_name
+                .get(base)
+                .or_else(|| entity_by_sql_name.get(base))
+            else {
+                return Err(HwsError::Validation(format!(
+                    "service_role '{}' query_tables references unknown entity '{qt}'",
+                    sr.name
+                )));
+            };
+            if low.ends_with("_history") {
+                normalized_q.push(format!("{}_history", tbl.sql_table_name));
+            } else {
+                normalized_q.push(tbl.sql_table_name.clone());
+            }
+        }
+
+        let mut normalized_s = Vec::with_capacity(sr.stream_tables.len());
+        for st in &sr.stream_tables {
+            let trimmed = st.trim();
+            if trimmed == "*" {
+                normalized_s.push("*".to_string());
+                continue;
+            }
+            let (tbl_part, row_filter_opt) = match trimmed.split_once(':') {
+                Some((t, f)) => (t.trim().to_ascii_lowercase(), Some(f.trim())),
+                None => (trimmed.to_ascii_lowercase(), None),
+            };
+            let Some(tbl) = entity_by_name
+                .get(&tbl_part)
+                .or_else(|| entity_by_sql_name.get(&tbl_part))
+            else {
+                return Err(HwsError::Validation(format!(
+                    "service_role '{}' stream_tables references unknown entity '{st}'",
+                    sr.name
+                )));
+            };
+            match row_filter_opt {
+                Some(rf) if !rf.is_empty() => {
+                    normalized_s.push(format!("{}:{rf}", tbl.sql_table_name));
+                }
+                _ => normalized_s.push(tbl.sql_table_name.clone()),
+            }
+        }
+
+        service_role_by_name.insert(
+            key.clone(),
+            HwsServiceRole {
+                name: key,
+                mode: sr.mode,
+                query_tables: normalized_q,
+                stream_tables: normalized_s,
+                permissions: sr.permissions.clone(),
+            },
+        );
+    }
+
     // Validate all @ref, @owner, and @e2ee attributes
     let mut owner_columns_by_sql_table = BTreeMap::new();
     let mut hidden_columns_by_sql_table = BTreeMap::new();
@@ -136,9 +248,9 @@ pub fn compile_schema_ast(schema: HwsSchema) -> Result<HwsCompiledSchema, HwsErr
                 }
                 for r in &f.e2ee_decrypt_roles {
                     let rl = r.trim().to_ascii_lowercase();
-                    if !role_by_name.contains_key(&rl) {
+                    if !role_by_name.contains_key(&rl) && !service_role_by_name.contains_key(&rl) {
                         return Err(HwsError::Validation(format!(
-                            "Field '{}.{}' @e2ee references undeclared role '{r}' (declare `role {rl} {{ ... }}` or use 'superadmin')",
+                            "Field '{}.{}' @e2ee references undeclared role or service_role '{r}'",
                             t.name, f.name
                         )));
                     }
@@ -272,14 +384,39 @@ pub fn compile_schema_ast(schema: HwsSchema) -> Result<HwsCompiledSchema, HwsErr
         if endpoint_by_id.contains_key(&id) {
             return Err(HwsError::Validation(format!("Duplicate endpoint '{id}'")));
         }
-        if let HwsAuth::Admin { ref any_roles, .. } = ep.auth {
-            for r in any_roles {
-                if !role_by_name.contains_key(&r.to_ascii_lowercase()) {
-                    return Err(HwsError::Validation(format!(
-                        "Endpoint '{id}' auth: admin(...) references undeclared role '{r}'"
-                    )));
+        match ep.auth {
+            HwsAuth::Admin { ref any_roles, .. } => {
+                for r in any_roles {
+                    if !role_by_name.contains_key(&r.to_ascii_lowercase()) {
+                        return Err(HwsError::Validation(format!(
+                            "Endpoint '{id}' auth: admin(...) references undeclared human role '{r}'"
+                        )));
+                    }
                 }
             }
+            HwsAuth::Service { ref any_roles, .. } => {
+                let is_mutation = matches!(ep.body, HwsEndpointBody::Atomic { .. })
+                    || ep.method != crate::ast::HttpMethod::Get;
+                for r in any_roles {
+                    let rl = r.to_ascii_lowercase();
+                    let Some(sr) = service_role_by_name.get(&rl) else {
+                        return Err(HwsError::Validation(format!(
+                            "Endpoint '{id}' auth: service(...) references undeclared service_role '{r}'"
+                        )));
+                    };
+                    if is_mutation && !sr.mode.allows_mutations_and_blobs() {
+                        return Err(HwsError::Validation(format!(
+                            "Mutation endpoint '{id}' cannot grant access to query_only service_role '{r}'"
+                        )));
+                    }
+                    if !is_mutation && !sr.mode.allows_queries_and_streams() {
+                        return Err(HwsError::Validation(format!(
+                            "Query endpoint '{id}' cannot grant access to mutate_only service_role '{r}'"
+                        )));
+                    }
+                }
+            }
+            _ => {}
         }
         for pf in ep.request_fields.iter().chain(&ep.response_fields) {
             if pf.e2ee {
@@ -290,9 +427,10 @@ pub fn compile_schema_ast(schema: HwsSchema) -> Result<HwsCompiledSchema, HwsErr
                     )));
                 }
                 for r in &pf.e2ee_decrypt_roles {
-                    if !role_by_name.contains_key(&r.to_ascii_lowercase()) {
+                    let rl = r.to_ascii_lowercase();
+                    if !role_by_name.contains_key(&rl) && !service_role_by_name.contains_key(&rl) {
                         return Err(HwsError::Validation(format!(
-                            "Endpoint '{id}' field '{}' @e2ee references undeclared role '{r}'",
+                            "Endpoint '{id}' field '{}' @e2ee references undeclared role or service_role '{r}'",
                             pf.name
                         )));
                     }
@@ -339,7 +477,10 @@ pub fn compile_schema_ast(schema: HwsSchema) -> Result<HwsCompiledSchema, HwsErr
             ));
         }
     }
-    if !schema.streams.is_empty() {
+    if !schema.streams.is_empty()
+        || !service_role_by_name.is_empty()
+        || ordered_tables.iter().any(|t| t.is_principal)
+    {
         ddl_parts.push(
             "CREATE TABLE IF NOT EXISTS _stream_acks (\n\
              \x20   ack_key TEXT PRIMARY KEY,\n\
@@ -360,6 +501,7 @@ pub fn compile_schema_ast(schema: HwsSchema) -> Result<HwsCompiledSchema, HwsErr
         &schema,
         &ordered_tables,
         &role_by_name,
+        &service_role_by_name,
         &required_e2ee_scopes,
         has_e2ee_fields,
     );
@@ -369,6 +511,7 @@ pub fn compile_schema_ast(schema: HwsSchema) -> Result<HwsCompiledSchema, HwsErr
         ddl_sql,
         primary_principal,
         role_by_name,
+        service_role_by_name,
         entity_by_name,
         entity_by_sql_name,
         projection_by_name,
@@ -595,6 +738,7 @@ fn build_contract_json(
     schema: &HwsSchema,
     ordered_tables: &[HwsTable],
     role_by_name: &BTreeMap<String, HwsRole>,
+    service_role_by_name: &BTreeMap<String, HwsServiceRole>,
     required_e2ee_scopes: &BTreeMap<String, Vec<String>>,
     has_e2ee_fields: bool,
 ) -> serde_json::Value {
@@ -606,6 +750,18 @@ fn build_contract_json(
                 "permissions": r.permissions,
                 "is_superadmin": r.name == ROLE_SUPERADMIN,
                 "governance_threshold": if r.name == ROLE_SUPERADMIN { "M-of-N" } else { "1-of-authorized-admin" },
+            })
+        })
+        .collect();
+    let service_roles_json: Vec<serde_json::Value> = service_role_by_name
+        .values()
+        .map(|sr| {
+            serde_json::json!({
+                "name": sr.name,
+                "mode": sr.mode.as_str(),
+                "query_tables": sr.query_tables,
+                "stream_tables": sr.stream_tables,
+                "permissions": sr.permissions,
             })
         })
         .collect();
@@ -692,6 +848,10 @@ fn build_contract_json(
                 HwsAuth::Admin {
                     any_roles,
                     required_permissions,
+                }
+                | HwsAuth::Service {
+                    any_roles,
+                    required_permissions,
                 } => (true, any_roles.clone(), required_permissions.clone()),
                 _ => (false, Vec::new(), Vec::new()),
             };
@@ -762,6 +922,12 @@ fn build_contract_json(
             "operational_tasks_and_decryption": "1-of-authorized-admin (superadmin supersedes all roles)",
             "decryption_velocity_circuit_breaker": true,
             "roles": roles_json
+        },
+        "service_rbac": {
+            "header": "x-hw-service-id",
+            "modes": ["query_only", "mutate_only", "query_and_mutate"],
+            "default_e2ee_decryption": "disabled (0 grants/min unless explicitly opted in)",
+            "service_roles": service_roles_json
         },
         "builtin_endpoints": [
             { "method": "GET", "path": "/schema/contract.json", "auth": "public" },

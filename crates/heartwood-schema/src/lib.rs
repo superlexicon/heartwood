@@ -12,8 +12,8 @@ pub mod validator;
 pub use ast::{
     HttpMethod, HwsAtomicStmt, HwsAuth, HwsCompiledSchema, HwsDefault, HwsEndpoint,
     HwsEndpointBody, HwsError, HwsField, HwsHistoryPolicy, HwsParamField, HwsProjection,
-    HwsProjectionItem, HwsRole, HwsSchema, HwsStream, HwsTable, HwsType, HwsValidation,
-    to_snake_case,
+    HwsProjectionItem, HwsRole, HwsSchema, HwsServiceRole, HwsStream, HwsTable, HwsType,
+    HwsValidation, ServiceAccessMode, to_snake_case,
 };
 pub use compiler::compile_schema_ast;
 pub use e2ee::{

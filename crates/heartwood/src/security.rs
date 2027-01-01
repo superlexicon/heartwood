@@ -23,7 +23,7 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::header::{self, HeaderMap, HeaderValue};
-use axum::http::{Method, StatusCode};
+use axum::http::{Method, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -31,11 +31,14 @@ use axum::Router;
 use dashmap::DashMap;
 use heartwood_bft::{
     AccountFreezeCert, DestructiveDdlCert, KeyResetCert, MysticetiNode, RevokeAdminAccountCert,
-    RollbackCert, RollbackMultisigPolicy, RotateNodeDekCert, RotateSuperadminsCert,
-    RuntimePolicyCert, UpsertAdminAccountCert, UpsertAdminRoleCert, verify_account_freeze_cert_ext,
+    RevokeServiceAccountCert, RollbackCert, RollbackMultisigPolicy, RotateNodeDekCert,
+    RotateSuperadminsCert, RuntimePolicyCert, UpsertAdminAccountCert, UpsertAdminRoleCert,
+    UpsertServiceAccountCert, UpsertServiceRoleCert, verify_account_freeze_cert_ext,
     verify_destructive_ddl_cert, verify_key_reset_cert, verify_revoke_admin_account_cert,
-    verify_rollback_cert, verify_rotate_dek_cert, verify_rotate_superadmins_cert,
-    verify_runtime_policy_cert, verify_upsert_admin_account_cert, verify_upsert_admin_role_cert,
+    verify_revoke_service_account_cert, verify_rollback_cert, verify_rotate_dek_cert,
+    verify_rotate_superadmins_cert, verify_runtime_policy_cert, verify_upsert_admin_account_cert,
+    verify_upsert_admin_role_cert, verify_upsert_service_account_cert,
+    verify_upsert_service_role_cert,
 };
 use heartwood_schema::{
     HDR_PFS_SESSION_BIND, HWS_MAX_TIMESTAMP_SKEW_MS, ROLE_ADMIN_WRAP_PREFIX,
@@ -44,11 +47,12 @@ use heartwood_schema::{
 };
 use heartwood_storage::{
     AdminAccountRecord, CmdOutcome, CmdPayload, HeartwoodDatabase, RejectCode,
-    RollbackCertVerifier, SecurityThreatRecord, StateMachineCmd, ThreatEnforcementAction,
-    ValidatorThreatObservation, VerifiedAccountFreeze, VerifiedAdminAccountRevoke,
-    VerifiedAdminAccountUpsert, VerifiedAdminRoleUpsert, VerifiedDestructiveDdl,
-    VerifiedRollbackMeta, VerifiedRuntimePolicy, VerifiedSuperadminRotation,
-    canonical_validator_threat_proof_bytes,
+    RollbackCertVerifier, SecurityThreatRecord, ServiceAccountRecord, StateMachineCmd,
+    ThreatEnforcementAction, ValidatorThreatObservation, VerifiedAccountFreeze,
+    VerifiedAdminAccountRevoke, VerifiedAdminAccountUpsert, VerifiedAdminRoleUpsert,
+    VerifiedDestructiveDdl, VerifiedRollbackMeta, VerifiedRuntimePolicy,
+    VerifiedServiceAccountRevoke, VerifiedServiceAccountUpsert, VerifiedServiceRoleUpsert,
+    VerifiedSuperadminRotation, canonical_validator_threat_proof_bytes,
 };
 use parking_lot::RwLock;
 use ring::signature::{ED25519, UnparsedPublicKey as Ed25519Verifier};
@@ -63,6 +67,36 @@ pub const HDR_POW_SOLUTION: &str = "x-hw-pow-solution";
 pub const HDR_TOPOLOGY_EPOCH: &str = "x-hw-topology-epoch";
 pub const HDR_NODE_LOAD_PCT: &str = "x-hw-node-load-pct";
 pub const HDR_NODE_DRAINING: &str = "x-hw-node-draining";
+pub const HDR_SERVICE_ID: &str = "x-hw-service-id";
+
+/// Extracts `x-hw-admin-id` or `x-hw-service-id`, failing closed (`401`) if both are present and differ.
+pub fn extract_admin_or_service_id(
+    headers: &HeaderMap,
+) -> Result<Option<String>, (StatusCode, String)> {
+    let read_opt = |k: &str| -> Option<String> {
+        headers
+            .get(k)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    match (read_opt("x-hw-admin-id"), read_opt(HDR_SERVICE_ID)) {
+        (Some(a), Some(s)) => {
+            if !a.eq_ignore_ascii_case(&s) {
+                Err((
+                    StatusCode::UNAUTHORIZED,
+                    "Conflicting x-hw-admin-id and x-hw-service-id headers".to_string(),
+                ))
+            } else {
+                Ok(Some(a))
+            }
+        }
+        (Some(a), None) => Ok(Some(a)),
+        (None, Some(s)) => Ok(Some(s)),
+        (None, None) => Ok(None),
+    }
+}
 
 const ADMIN_FAIL_RPS: f64 = 5.0;
 const ADMIN_FAIL_BURST: f64 = 10.0;
@@ -176,12 +210,16 @@ fn leading_zero_bits(bytes: &[u8]) -> u32 {
     total
 }
 
+pub type HostedAppCorsChecker =
+    Arc<dyn Fn(&HeaderMap, &Uri, &str) -> Option<bool> + Send + Sync>;
+
 /// Shared state for HTTP security headers, live-updatable default-deny CORS, per-IP & `/24`/`/48`
 /// subnet token buckets, Priority Admin Lane, stateless `BLAKE3` PoW Penalty Box, and Preemptive
 /// Cross-Node Threat Intelligence sharing (`SPACE_SECURITY_THREATS`).
 #[derive(Clone)]
 pub struct HttpSecurityState {
     pub allowed_cors_origins: Arc<RwLock<Vec<String>>>,
+    hosted_app_cors_checker: Arc<RwLock<Option<HostedAppCorsChecker>>>,
     pub rate_limit_rps: Arc<RwLock<Option<u32>>>,
     buckets: Arc<DashMap<String, (f64, Instant)>>,
     strikes: Arc<DashMap<String, u64>>,
@@ -229,6 +267,7 @@ impl HttpSecurityState {
             .collect();
         Self {
             allowed_cors_origins: Arc::new(RwLock::new(allowed_cors_origins)),
+            hosted_app_cors_checker: Arc::new(RwLock::new(None)),
             rate_limit_rps: Arc::new(RwLock::new(rate_limit_rps)),
             buckets: Arc::new(DashMap::new()),
             strikes: Arc::new(DashMap::new()),
@@ -525,6 +564,19 @@ impl HttpSecurityState {
         self.buckets.clear();
     }
 
+    pub fn set_hosted_app_cors_checker(&self, checker: HostedAppCorsChecker) {
+        *self.hosted_app_cors_checker.write() = Some(checker);
+    }
+
+    fn is_origin_allowed_for_req(&self, headers: &HeaderMap, uri: &Uri, origin: &str) -> bool {
+        if let Some(ref checker) = *self.hosted_app_cors_checker.read() {
+            if let Some(app_decision) = checker(headers, uri, origin) {
+                return app_decision;
+            }
+        }
+        self.is_origin_allowed(origin)
+    }
+
     fn is_origin_allowed(&self, origin: &str) -> bool {
         self.allowed_cors_origins.read().iter().any(|o| o == origin)
     }
@@ -575,6 +627,8 @@ pub struct BftRollbackCertVerifier {
     pub sec_state: HttpSecurityState,
     pub allow_key_reset: Arc<AtomicBool>,
     pub require_encrypted_payloads: Arc<AtomicBool>,
+    pub scoped_app: Option<(String, HeartwoodDatabase)>,
+    pub expected_platform_scope: Option<String>,
 }
 
 impl BftRollbackCertVerifier {
@@ -583,6 +637,36 @@ impl BftRollbackCertVerifier {
             .read()
             .clone()
             .ok_or_else(|| "No active superadmin multisig policy on node".to_string())
+    }
+
+    fn target_db(&self) -> &HeartwoodDatabase {
+        match &self.scoped_app {
+            Some((_, db)) => db,
+            None => self.bft.db(),
+        }
+    }
+
+    fn check_nonce_scope(&self, nonce: &str) -> Result<(), String> {
+        match &self.scoped_app {
+            Some((app_id, _)) => {
+                let prefix = format!("app:{app_id}:");
+                if !nonce.starts_with(&prefix) {
+                    return Err(format!(
+                        "Cross-app governance replay rejected: cert nonce for app '{app_id}' must start with '{prefix}'"
+                    ));
+                }
+                Ok(())
+            }
+            None => {
+                if nonce.starts_with("app:") {
+                    return Err(
+                        "Hosted-app governance certificate cannot be replayed on Tier-1 Platform governance"
+                            .into(),
+                    );
+                }
+                Ok(())
+            }
+        }
     }
 }
 
@@ -595,6 +679,7 @@ impl RollbackCertVerifier for BftRollbackCertVerifier {
         let policy = self.active_policy()?;
         let cert: RollbackCert = serde_json::from_slice(cert_bytes)
             .map_err(|e| format!("Invalid RollbackCert JSON: {e}"))?;
+        self.check_nonce_scope(&cert.nonce)?;
         let signers = verify_rollback_cert(&policy, &cert, now_ms).map_err(|e| e.to_string())?;
         Ok(VerifiedRollbackMeta {
             target_lsn: cert.target_lsn,
@@ -614,6 +699,15 @@ impl RollbackCertVerifier for BftRollbackCertVerifier {
         let policy = self.active_policy()?;
         let cert: RotateSuperadminsCert = serde_json::from_slice(cert_bytes)
             .map_err(|e| format!("Invalid RotateSuperadminsCert JSON: {e}"))?;
+        self.check_nonce_scope(&cert.nonce)?;
+        if let Some(ref exp_plat) = self.expected_platform_scope {
+            if cert.platform.trim() != exp_plat.trim() {
+                return Err(format!(
+                    "RotateSuperadminsCert platform '{}' does not match expected scope '{exp_plat}'",
+                    cert.platform
+                ));
+            }
+        }
         if cert.epoch != expected_next_epoch {
             return Err(format!(
                 "RotateSuperadminsCert epoch mismatch: expected {expected_next_epoch}, got {}",
@@ -623,7 +717,9 @@ impl RollbackCertVerifier for BftRollbackCertVerifier {
         let (signers, new_policy) =
             verify_rotate_superadmins_cert(&policy, &cert, now_ms).map_err(|e| e.to_string())?;
         *self.live_policy.write() = Some(new_policy.clone());
-        self.bft.set_superadmin_multisig_policy(new_policy.clone());
+        if self.scoped_app.is_none() {
+            self.bft.set_superadmin_multisig_policy(new_policy.clone());
+        }
         Ok(VerifiedSuperadminRotation {
             epoch: cert.epoch,
             new_threshold: new_policy.threshold,
@@ -641,9 +737,10 @@ impl RollbackCertVerifier for BftRollbackCertVerifier {
         let policy = self.active_policy()?;
         let cert: AccountFreezeCert = serde_json::from_slice(cert_bytes)
             .map_err(|e| format!("Invalid AccountFreezeCert JSON: {e}"))?;
+        self.check_nonce_scope(&cert.nonce)?;
         // Allow active operational admins holding `"accounts:freeze"` to trigger emergency freeze (`freeze == true`),
         // while `unfreeze` (`freeze == false`) strictly requires `M`-of-`N` superadmins!
-        let snap = self.bft.db().storage().latest_snapshot();
+        let snap = self.target_db().storage().latest_snapshot();
         let roles_map = HeartwoodDatabase::read_all_admin_roles_on(&*snap, None);
         let accounts = HeartwoodDatabase::read_all_admin_accounts_on(&*snap, None);
         let extra_freezers: Vec<[u8; 32]> = accounts
@@ -669,6 +766,7 @@ impl RollbackCertVerifier for BftRollbackCertVerifier {
         let policy = self.active_policy()?;
         let cert: DestructiveDdlCert = serde_json::from_slice(cert_bytes)
             .map_err(|e| format!("Invalid DestructiveDdlCert JSON: {e}"))?;
+        self.check_nonce_scope(&cert.nonce)?;
         let signers =
             verify_destructive_ddl_cert(&policy, &cert, now_ms).map_err(|e| e.to_string())?;
         Ok(VerifiedDestructiveDdl {
@@ -688,6 +786,7 @@ impl RollbackCertVerifier for BftRollbackCertVerifier {
         let policy = self.active_policy()?;
         let cert: RuntimePolicyCert = serde_json::from_slice(cert_bytes)
             .map_err(|e| format!("Invalid RuntimePolicyCert JSON: {e}"))?;
+        self.check_nonce_scope(&cert.nonce)?;
         if cert.epoch != expected_next_epoch {
             return Err(format!(
                 "RuntimePolicyCert epoch mismatch: expected {expected_next_epoch}, got {}",
@@ -721,6 +820,7 @@ impl RollbackCertVerifier for BftRollbackCertVerifier {
         let policy = self.active_policy()?;
         let cert: UpsertAdminRoleCert = serde_json::from_slice(cert_bytes)
             .map_err(|e| format!("Invalid UpsertAdminRoleCert JSON: {e}"))?;
+        self.check_nonce_scope(&cert.nonce)?;
         if let Some(ref sup_w) = cert.wrapped_for_superadmin_role {
             validate_x25519_keybox_str("wrapped_for_superadmin_role", ROLE_SUPER_WRAP_PREFIX, sup_w)
                 .map_err(|e| e.to_string())?;
@@ -751,6 +851,7 @@ impl RollbackCertVerifier for BftRollbackCertVerifier {
         let policy = self.active_policy()?;
         let cert: UpsertAdminAccountCert = serde_json::from_slice(cert_bytes)
             .map_err(|e| format!("Invalid UpsertAdminAccountCert JSON: {e}"))?;
+        self.check_nonce_scope(&cert.nonce)?;
         for (rname, w) in &cert.wrapped_role_keys {
             validate_x25519_keybox_str(&format!("wrapped_role_keys[{rname}]"), ROLE_ADMIN_WRAP_PREFIX, w)
                 .map_err(|e| e.to_string())?;
@@ -779,10 +880,98 @@ impl RollbackCertVerifier for BftRollbackCertVerifier {
         let policy = self.active_policy()?;
         let cert: RevokeAdminAccountCert = serde_json::from_slice(cert_bytes)
             .map_err(|e| format!("Invalid RevokeAdminAccountCert JSON: {e}"))?;
+        self.check_nonce_scope(&cert.nonce)?;
         let signers =
             verify_revoke_admin_account_cert(&policy, &cert, now_ms).map_err(|e| e.to_string())?;
         Ok(VerifiedAdminAccountRevoke {
             admin_id: cert.admin_id,
+            reason: cert.reason,
+            authorized_by: signers.into_iter().map(hex::encode).collect(),
+        })
+    }
+
+    fn verify_upsert_service_role(
+        &self,
+        cert_bytes: &[u8],
+        now_ms: u64,
+    ) -> Result<VerifiedServiceRoleUpsert, String> {
+        let policy = self.active_policy()?;
+        let cert: UpsertServiceRoleCert = serde_json::from_slice(cert_bytes)
+            .map_err(|e| format!("Invalid UpsertServiceRoleCert JSON: {e}"))?;
+        self.check_nonce_scope(&cert.nonce)?;
+        for (sid, w) in &cert.wrapped_for_services {
+            validate_x25519_keybox_str(
+                &format!("wrapped_for_services[{sid}]"),
+                ROLE_ADMIN_WRAP_PREFIX,
+                w,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let (signers, _) =
+            verify_upsert_service_role_cert(&policy, &cert, now_ms).map_err(|e| e.to_string())?;
+        Ok(VerifiedServiceRoleUpsert {
+            role_name: cert.role_name,
+            mode: cert.mode,
+            query_tables: cert.query_tables,
+            stream_tables: cert.stream_tables,
+            permissions: cert.permissions,
+            key_epoch: cert.key_epoch,
+            role_x25519_pubkey_hex: cert.role_x25519_pubkey_hex,
+            wrapped_for_services: cert.wrapped_for_services,
+            reason: cert.reason,
+            authorized_by: signers.into_iter().map(hex::encode).collect(),
+        })
+    }
+
+    fn verify_upsert_service_account(
+        &self,
+        cert_bytes: &[u8],
+        now_ms: u64,
+    ) -> Result<VerifiedServiceAccountUpsert, String> {
+        let policy = self.active_policy()?;
+        let cert: UpsertServiceAccountCert = serde_json::from_slice(cert_bytes)
+            .map_err(|e| format!("Invalid UpsertServiceAccountCert JSON: {e}"))?;
+        self.check_nonce_scope(&cert.nonce)?;
+        for (rname, w) in &cert.wrapped_role_keys {
+            validate_x25519_keybox_str(
+                &format!("wrapped_role_keys[{rname}]"),
+                ROLE_ADMIN_WRAP_PREFIX,
+                w,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let (signers, ed_pk, x_pk) = verify_upsert_service_account_cert(&policy, &cert, now_ms)
+            .map_err(|e| e.to_string())?;
+        Ok(VerifiedServiceAccountUpsert {
+            service_id: cert.service_id,
+            label: cert.label,
+            ed25519_pubkey: ed_pk,
+            x25519_pubkey: x_pk,
+            mode_override: cert.mode_override,
+            service_roles: cert.service_roles,
+            extra_query_tables: cert.extra_query_tables,
+            extra_stream_tables: cert.extra_stream_tables,
+            extra_permissions: cert.extra_permissions,
+            max_decrypt_grants_per_min: cert.max_decrypt_grants_per_min,
+            wrapped_role_keys: cert.wrapped_role_keys,
+            reason: cert.reason,
+            authorized_by: signers.into_iter().map(hex::encode).collect(),
+        })
+    }
+
+    fn verify_revoke_service_account(
+        &self,
+        cert_bytes: &[u8],
+        now_ms: u64,
+    ) -> Result<VerifiedServiceAccountRevoke, String> {
+        let policy = self.active_policy()?;
+        let cert: RevokeServiceAccountCert = serde_json::from_slice(cert_bytes)
+            .map_err(|e| format!("Invalid RevokeServiceAccountCert JSON: {e}"))?;
+        self.check_nonce_scope(&cert.nonce)?;
+        let signers =
+            verify_revoke_service_account_cert(&policy, &cert, now_ms).map_err(|e| e.to_string())?;
+        Ok(VerifiedServiceAccountRevoke {
+            service_id: cert.service_id,
             reason: cert.reason,
             authorized_by: signers.into_iter().map(hex::encode).collect(),
         })
@@ -811,7 +1000,9 @@ impl RollbackCertVerifier for BftRollbackCertVerifier {
                 operator_pubkeys: active_pubkeys,
             };
             *self.live_policy.write() = Some(updated.clone());
-            self.bft.set_superadmin_multisig_policy(updated);
+            if self.scoped_app.is_none() {
+                self.bft.set_superadmin_multisig_policy(updated);
+            }
         }
     }
 
@@ -905,6 +1096,12 @@ pub fn verify_signed_admin_headers(
             .map(str::to_string)
             .ok_or_else(|| (StatusCode::UNAUTHORIZED, format!("Missing required admin header '{k}'")))
     };
+    if headers.contains_key(HDR_SERVICE_ID) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Machine ServicePrincipals (x-hw-service-id) cannot access human admin/governance endpoints; use x-hw-admin-id".to_string(),
+        ));
+    }
     let raw_admin_id = get_h("x-hw-admin-id")?;
     let nonce = get_h("x-hw-nonce")?;
     let timestamp_ms: u64 = get_h("x-hw-timestamp-ms")?
@@ -987,11 +1184,108 @@ pub fn verify_signed_admin_headers(
     Ok((admin, nonce, timestamp_ms, sig_bytes))
 }
 
+/// Verifies `Ed25519`-signed non-human Side-App `ServicePrincipal` headers (`x-hw-service-id`,
+/// `x-hw-nonce`, `x-hw-timestamp-ms`, `x-hw-signature`, `x-hw-pfs-session`) strictly against
+/// `SPACE_SERVICE_ACCOUNTS` + `SPACE_SERVICE_ROLES` (isolated from human `SPACE_ADMIN_ACCOUNTS`).
+pub fn verify_signed_service_headers(
+    db: &HeartwoodDatabase,
+    endpoint_id: &str,
+    headers: &HeaderMap,
+    sign_bytes: &[u8],
+    endpoint_is_mutation: Option<bool>,
+    any_roles: &[String],
+    required_perms: &[String],
+) -> Result<(ServiceAccountRecord, String, u64, [u8; 64]), (StatusCode, String)> {
+    if headers.contains_key("x-hw-admin-id") {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Service endpoints strictly require 'x-hw-service-id' (not human 'x-hw-admin-id')"
+                .to_string(),
+        ));
+    }
+    let get_h = |k: &str| -> Result<String, (StatusCode, String)> {
+        headers
+            .get(k)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    format!("Missing required service header '{k}'"),
+                )
+            })
+    };
+    let raw_service_id = get_h(HDR_SERVICE_ID)?;
+    let nonce = get_h("x-hw-nonce")?;
+    let timestamp_ms: u64 = get_h("x-hw-timestamp-ms")?
+        .parse()
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid x-hw-timestamp-ms".to_string()))?;
+    let sig_hex = get_h("x-hw-signature")?;
+    let sig_bytes =
+        decode_ed25519_sig_hex(&sig_hex).map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?;
+    let pfs_sid = extract_pfs_session_bind(headers);
+
+    let now_ms = current_unix_ms();
+    if timestamp_ms == 0 || now_ms.abs_diff(timestamp_ms) > HWS_MAX_TIMESTAMP_SKEW_MS {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            format!(
+                "Service signature timestamp must be non-zero and within {}s skew window",
+                HWS_MAX_TIMESTAMP_SKEW_MS / 1000
+            ),
+        ));
+    }
+
+    let snap = db.storage().latest_snapshot();
+    let svc = db
+        .resolve_service_account_on(&*snap, None, &raw_service_id)
+        .ok_or_else(|| {
+            (
+                StatusCode::UNAUTHORIZED,
+                format!("Unknown service principal '{raw_service_id}'"),
+            )
+        })?;
+    if !svc.is_active() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!(
+                "Service principal '{}' is revoked/frozen: {}",
+                svc.service_id,
+                svc.revoked_reason.as_deref().unwrap_or("revoked")
+            ),
+        ));
+    }
+
+    let digest = canonical_admin_request_digest_with_pfs(
+        pfs_sid.as_deref(),
+        endpoint_id,
+        &raw_service_id,
+        &nonce,
+        timestamp_ms,
+        sign_bytes,
+    );
+    verify_ed25519_digest(&svc.ed25519_pubkey, &digest, &sig_bytes)
+        .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?;
+
+    let s_roles = HeartwoodDatabase::read_all_service_roles_on(&*snap, None);
+    if let Some(is_mut) = endpoint_is_mutation {
+        svc.satisfies_endpoint_auth(&s_roles, is_mut, any_roles, required_perms)
+            .map_err(|msg| (StatusCode::FORBIDDEN, msg))?;
+    }
+
+    Ok((svc, nonce, timestamp_ms, sig_bytes))
+}
+
 fn is_admin_or_ops_path(path: &str, headers: &HeaderMap) -> bool {
     path.starts_with("/admin/")
+        || path.starts_with("/platform/")
+        || path.starts_with("/service/")
         || path == "/metrics"
         || path == "/cluster/status"
         || headers.contains_key("x-hw-admin-id")
+        || headers.contains_key(HDR_SERVICE_ID)
 }
 
 /// Axum middleware enforcing security headers, default-deny CORS, per-IP public token buckets,
@@ -1009,10 +1303,10 @@ pub async fn security_headers_cors_and_ratelimit(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
-    // 1. Default-deny CORS preflight check
+    // 1. Default-deny CORS preflight check (per-app isolated when targeting a hosted app!)
     if method == Method::OPTIONS {
         if let Some(ref origin) = origin_opt {
-            if sec.is_origin_allowed(origin) {
+            if sec.is_origin_allowed_for_req(req.headers(), req.uri(), origin) {
                 let mut resp = StatusCode::NO_CONTENT.into_response();
                 apply_cors_headers(&mut resp, origin);
                 apply_security_headers(&mut resp);
@@ -1052,7 +1346,8 @@ pub async fn security_headers_cors_and_ratelimit(
                     // In PenaltyBox:
                     // (a) Unsigned / unauthenticated admin & ops probes are preemptively blocked (`403`)!
                     if admin_lane
-                        && !(req.headers().contains_key("x-hw-admin-id")
+                        && !((req.headers().contains_key("x-hw-admin-id")
+                            || req.headers().contains_key(HDR_SERVICE_ID))
                             && req.headers().contains_key("x-hw-signature"))
                     {
                         let mut resp = (
@@ -1191,6 +1486,8 @@ pub async fn security_headers_cors_and_ratelimit(
         None
     };
 
+    let req_headers_snapshot = req.headers().clone();
+    let req_uri_snapshot = req.uri().clone();
     let mut resp = next.run(req).await;
     if resp.extensions().get::<PfsAeadTamperStrike>().is_some() {
         sec.record_strike(
@@ -1231,7 +1528,7 @@ pub async fn security_headers_cors_and_ratelimit(
         }
     }
     if let Some(ref origin) = origin_opt {
-        if sec.is_origin_allowed(origin) {
+        if sec.is_origin_allowed_for_req(&req_headers_snapshot, &req_uri_snapshot, origin) {
             apply_cors_headers(&mut resp, origin);
         }
     }
@@ -1253,18 +1550,22 @@ fn apply_security_headers(resp: &mut Response) {
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    h.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"),
-    );
+    if !h.contains_key(header::CONTENT_SECURITY_POLICY) {
+        h.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"),
+        );
+    }
     h.insert(
         header::HeaderName::from_static("permissions-policy"),
         HeaderValue::from_static("camera=(), microphone=(), geolocation=(), payment=()"),
     );
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if !h.contains_key(header::CACHE_CONTROL) {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
 }
 
-fn apply_cors_headers(resp: &mut Response, origin: &str) {
+pub(crate) fn apply_cors_headers(resp: &mut Response, origin: &str) {
     let h = resp.headers_mut();
     if let Ok(v) = HeaderValue::from_str(origin) {
         h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
@@ -1281,12 +1582,12 @@ fn apply_cors_headers(resp: &mut Response, origin: &str) {
     h.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
         HeaderValue::from_static(
-            "content-type, x-hw-principal-id, x-hw-admin-id, x-hw-key-id, x-hw-nonce, x-hw-timestamp-ms, x-hw-signature, x-hw-min-lsn, last-event-id, x-hw-envelope-ticket, x-hw-envelope-nonce, x-hw-enc-query, x-hw-pow-solution",
+            "content-type, x-hw-app-id, x-hw-principal-id, x-hw-admin-id, x-hw-service-id, x-hw-key-id, x-hw-nonce, x-hw-timestamp-ms, x-hw-signature, x-hw-min-lsn, last-event-id, x-hw-envelope-ticket, x-hw-envelope-nonce, x-hw-enc-query, x-hw-pow-solution",
         ),
     );
     h.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("x-commit-lsn, x-applied-lsn, x-hw-envelope-nonce, x-hw-envelope-sse, x-hw-pow-challenge, x-hw-topology-epoch, x-hw-node-load-pct, x-hw-node-draining"),
+        HeaderValue::from_static("x-commit-lsn, x-applied-lsn, x-hw-app-id, x-hw-asset-blake3, x-hw-envelope-nonce, x-hw-envelope-sse, x-hw-pow-challenge, x-hw-topology-epoch, x-hw-node-load-pct, x-hw-node-draining"),
     );
 }
 
@@ -1351,6 +1652,21 @@ struct RevokeAdminReq {
 }
 
 #[derive(serde::Deserialize)]
+struct UpsertServiceRoleReq {
+    cert: UpsertServiceRoleCert,
+}
+
+#[derive(serde::Deserialize)]
+struct UpsertServiceAccountReq {
+    cert: UpsertServiceAccountCert,
+}
+
+#[derive(serde::Deserialize)]
+struct RevokeServiceAccountReq {
+    cert: RevokeServiceAccountCert,
+}
+
+#[derive(serde::Deserialize)]
 struct DecryptGrantReq {
     target_principal_id: String,
     scope: String,
@@ -1387,6 +1703,13 @@ pub fn key_reset_admin_router(
                         .into_response();
                 };
                 let now_ms = current_unix_ms();
+                if let Err(msg) = ctx.check_gov_nonce_scope(&req.cert.nonce) {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({ "error": msg })),
+                    )
+                        .into_response();
+                }
                 if let Err(e) = verify_key_reset_cert(&policy, &req.cert, now_ms) {
                     return (
                         StatusCode::FORBIDDEN,
@@ -1437,8 +1760,7 @@ pub fn key_reset_admin_router(
                     req.cert.principal_id, req.cert.nonce
                 );
                 match ctx
-                    .bft
-                    .submit_write(StateMachineCmd {
+                    .submit_scoped_cmd(StateMachineCmd {
                         idempotency_key: idemp,
                         payload: CmdPayload::SignedEndpointCall {
                             endpoint_id: BUILTIN_ADMIN_KEY_RESET_ID.to_string(),
@@ -1496,6 +1818,8 @@ pub fn rollback_admin_router(
     let db_freeze_check = db.clone();
     let db_roles = db.clone();
     let db_admins = db.clone();
+    let db_sroles = db.clone();
+    let db_svcs = db.clone();
     let db_audit = db.clone();
     let db_threats = db.clone();
     let db_ban = db.clone();
@@ -1510,6 +1834,9 @@ pub fn rollback_admin_router(
     let pol_role_up = Arc::clone(&live_policy);
     let pol_adm_up = Arc::clone(&live_policy);
     let pol_adm_rev = Arc::clone(&live_policy);
+    let pol_srole_up = Arc::clone(&live_policy);
+    let pol_svc_up = Arc::clone(&live_policy);
+    let pol_svc_rev = Arc::clone(&live_policy);
 
     let ctx_rb = ctx.clone();
     let ctx_rot_sa = ctx.clone();
@@ -1520,6 +1847,9 @@ pub fn rollback_admin_router(
     let ctx_role_up = ctx.clone();
     let ctx_adm_up = ctx.clone();
     let ctx_adm_rev = ctx.clone();
+    let ctx_srole_up = ctx.clone();
+    let ctx_svc_up = ctx.clone();
+    let ctx_svc_rev = ctx.clone();
     let ctx_ban = ctx.clone();
     let ctx_unban = ctx.clone();
     let ctx_dec = ctx;
@@ -1605,6 +1935,13 @@ pub fn rollback_admin_router(
                         )
                             .into_response();
                     };
+                    if let Err(msg) = ctx.check_gov_nonce_scope(&req.cert.nonce) {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({ "error": msg })),
+                        )
+                            .into_response();
+                    }
                     if let Err(e) = verify_rollback_cert(&policy, &req.cert, current_unix_ms()) {
                         return (
                             StatusCode::FORBIDDEN,
@@ -1617,8 +1954,7 @@ pub fn rollback_admin_router(
                     };
                     let idemp = format!("gov:rollback:{}:{}", req.cert.target_lsn, req.cert.nonce);
                     match ctx
-                        .bft
-                        .submit_write(StateMachineCmd {
+                        .submit_scoped_cmd(StateMachineCmd {
                             idempotency_key: idemp,
                             payload: CmdPayload::RollbackToLsn {
                                 cert_bytes,
@@ -2092,28 +2428,281 @@ pub fn rollback_admin_router(
             }),
         )
         .route(
+            "/admin/v1/rbac/service-roles",
+            get(move |headers: HeaderMap| {
+                let db = db_sroles.clone();
+                async move {
+                    if let Err((st, msg)) = verify_signed_admin_headers(
+                        &db,
+                        "GET /admin/v1/rbac/service-roles",
+                        &headers,
+                        b"",
+                        &[],
+                        &["rbac:read".to_string()],
+                    ) {
+                        return (st, Json(serde_json::json!({ "error": msg }))).into_response();
+                    }
+                    match db.list_service_roles() {
+                        Ok(list) => {
+                            let safe: Vec<serde_json::Value> = list
+                                .into_iter()
+                                .map(|r| {
+                                    serde_json::json!({
+                                        "role_name": r.role_name,
+                                        "mode": r.mode.as_str(),
+                                        "query_tables": r.query_tables,
+                                        "stream_tables": r.stream_tables,
+                                        "permissions": r.permissions,
+                                        "key_epoch": r.key_epoch,
+                                        "role_x25519_pubkey_hex": r.role_x25519_pubkey_hex,
+                                    })
+                                })
+                                .collect();
+                            (
+                                StatusCode::OK,
+                                Json(serde_json::json!({ "service_roles": safe })),
+                            )
+                                .into_response()
+                        }
+                        Err(e) => (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({ "error": e.to_string() })),
+                        )
+                            .into_response(),
+                    }
+                }
+            }),
+        )
+        .route(
+            "/admin/v1/rbac/service-roles/upsert",
+            post(move |Json(req): Json<UpsertServiceRoleReq>| {
+                let ctx = ctx_srole_up.clone();
+                let pol = Arc::clone(&pol_srole_up);
+                async move {
+                    let Some(policy) = pol.read().clone() else {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({ "error": "No superadmin multisig policy active" })),
+                        )
+                            .into_response();
+                    };
+                    if let Err(msg) = ctx.check_gov_nonce_scope(&req.cert.nonce) {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({ "error": msg })),
+                        )
+                            .into_response();
+                    }
+                    if let Err(e) =
+                        verify_upsert_service_role_cert(&policy, &req.cert, current_unix_ms())
+                    {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({ "error": e.to_string() })),
+                        )
+                            .into_response();
+                    }
+                    for (sid, w) in &req.cert.wrapped_for_services {
+                        if let Err(e) = validate_x25519_keybox_str(
+                            &format!("wrapped_for_services[{sid}]"),
+                            ROLE_ADMIN_WRAP_PREFIX,
+                            w,
+                        ) {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(serde_json::json!({ "error": e.to_string() })),
+                            )
+                                .into_response();
+                        }
+                    }
+                    let Ok(cert_bytes) = serde_json::to_vec(&req.cert) else {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    };
+                    let idemp = format!(
+                        "gov:rbac_srole_up:{}:{}",
+                        req.cert.role_name, req.cert.nonce
+                    );
+                    submit_gov_cmd(
+                        &ctx,
+                        StateMachineCmd {
+                            idempotency_key: idemp,
+                            payload: CmdPayload::UpsertServiceRole { cert_bytes },
+                        },
+                    )
+                    .await
+                }
+            }),
+        )
+        .route(
+            "/admin/v1/rbac/services",
+            get(move |headers: HeaderMap| {
+                let db = db_svcs.clone();
+                async move {
+                    if let Err((st, msg)) = verify_signed_admin_headers(
+                        &db,
+                        "GET /admin/v1/rbac/services",
+                        &headers,
+                        b"",
+                        &[],
+                        &["rbac:read".to_string()],
+                    ) {
+                        return (st, Json(serde_json::json!({ "error": msg }))).into_response();
+                    }
+                    let snap = db.storage().latest_snapshot();
+                    let s_roles = HeartwoodDatabase::read_all_service_roles_on(&*snap, None);
+                    match db.list_service_accounts() {
+                        Ok(list) => {
+                            let safe: Vec<serde_json::Value> = list
+                                .into_iter()
+                                .map(|s| {
+                                    serde_json::json!({
+                                        "service_id": s.service_id,
+                                        "label": s.label,
+                                        "ed25519_pubkey_hex": hex::encode(s.ed25519_pubkey),
+                                        "x25519_pubkey_hex": hex::encode(s.x25519_pubkey),
+                                        "effective_mode": s.effective_mode(&s_roles).as_str(),
+                                        "mode_override": s.mode_override.map(|m| m.as_str()),
+                                        "service_roles": s.service_roles,
+                                        "effective_query_tables": s.effective_query_tables(&s_roles),
+                                        "effective_stream_specs": s.effective_stream_specs(&s_roles),
+                                        "effective_permissions": s.effective_permissions(&s_roles),
+                                        "max_decrypt_grants_per_min": s.max_decrypt_grants_per_min,
+                                        "active": s.is_active(),
+                                        "revoked_at_hlc": s.revoked_at_hlc,
+                                        "revoked_reason": s.revoked_reason,
+                                    })
+                                })
+                                .collect();
+                            (
+                                StatusCode::OK,
+                                Json(serde_json::json!({ "services": safe })),
+                            )
+                                .into_response()
+                        }
+                        Err(e) => (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({ "error": e.to_string() })),
+                        )
+                            .into_response(),
+                    }
+                }
+            }),
+        )
+        .route(
+            "/admin/v1/rbac/services/upsert",
+            post(move |Json(req): Json<UpsertServiceAccountReq>| {
+                let ctx = ctx_svc_up.clone();
+                let pol = Arc::clone(&pol_svc_up);
+                async move {
+                    let Some(policy) = pol.read().clone() else {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({ "error": "No superadmin multisig policy active" })),
+                        )
+                            .into_response();
+                    };
+                    if let Err(msg) = ctx.check_gov_nonce_scope(&req.cert.nonce) {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({ "error": msg })),
+                        )
+                            .into_response();
+                    }
+                    if let Err(e) =
+                        verify_upsert_service_account_cert(&policy, &req.cert, current_unix_ms())
+                    {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({ "error": e.to_string() })),
+                        )
+                            .into_response();
+                    }
+                    for (rname, w) in &req.cert.wrapped_role_keys {
+                        if let Err(e) = validate_x25519_keybox_str(
+                            &format!("wrapped_role_keys[{rname}]"),
+                            ROLE_ADMIN_WRAP_PREFIX,
+                            w,
+                        ) {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(serde_json::json!({ "error": e.to_string() })),
+                            )
+                                .into_response();
+                        }
+                    }
+                    let Ok(cert_bytes) = serde_json::to_vec(&req.cert) else {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    };
+                    let idemp = format!(
+                        "gov:rbac_svc_up:{}:{}",
+                        req.cert.service_id, req.cert.nonce
+                    );
+                    submit_gov_cmd(
+                        &ctx,
+                        StateMachineCmd {
+                            idempotency_key: idemp,
+                            payload: CmdPayload::UpsertServiceAccount { cert_bytes },
+                        },
+                    )
+                    .await
+                }
+            }),
+        )
+        .route(
+            "/admin/v1/rbac/services/revoke",
+            post(move |Json(req): Json<RevokeServiceAccountReq>| {
+                let ctx = ctx_svc_rev.clone();
+                let pol = Arc::clone(&pol_svc_rev);
+                async move {
+                    let Some(policy) = pol.read().clone() else {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({ "error": "No superadmin multisig policy active" })),
+                        )
+                            .into_response();
+                    };
+                    if let Err(msg) = ctx.check_gov_nonce_scope(&req.cert.nonce) {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({ "error": msg })),
+                        )
+                            .into_response();
+                    }
+                    if let Err(e) =
+                        verify_revoke_service_account_cert(&policy, &req.cert, current_unix_ms())
+                    {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({ "error": e.to_string() })),
+                        )
+                            .into_response();
+                    }
+                    let Ok(cert_bytes) = serde_json::to_vec(&req.cert) else {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    };
+                    let idemp = format!(
+                        "gov:rbac_svc_rev:{}:{}",
+                        req.cert.service_id, req.cert.nonce
+                    );
+                    submit_gov_cmd(
+                        &ctx,
+                        StateMachineCmd {
+                            idempotency_key: idemp,
+                            payload: CmdPayload::RevokeServiceAccount { cert_bytes },
+                        },
+                    )
+                    .await
+                }
+            }),
+        )
+        .route(
             "/admin/v1/e2ee/decrypt-grant",
             post(move |headers: HeaderMap, body: Bytes| {
                 let ctx = ctx_dec.clone();
                 let db = db_dec.clone();
                 let scopes = Arc::clone(&scopes_arc);
                 async move {
-                    let raw_admin_id = match headers
-                        .get("x-hw-admin-id")
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        Some(s) => s.to_string(),
-                        None => {
-                            return (
-                                StatusCode::UNAUTHORIZED,
-                                Json(serde_json::json!({ "error": "Missing x-hw-admin-id" })),
-                            )
-                                .into_response();
-                        }
-                    };
-                    let (_, nonce, timestamp_ms, sig_bytes) = match verify_signed_admin_headers(
+                    let (admin, nonce, timestamp_ms, sig_bytes) = match verify_signed_admin_headers(
                         &db,
                         "POST /admin/v1/e2ee/decrypt-grant",
                         &headers,
@@ -2126,6 +2715,7 @@ pub fn rollback_admin_router(
                             return (st, Json(serde_json::json!({ "error": msg }))).into_response();
                         }
                     };
+                    let raw_admin_id = admin.admin_id;
                     let req: DecryptGrantReq = match serde_json::from_slice(&body) {
                         Ok(r) => r,
                         Err(e) => {
@@ -2141,8 +2731,7 @@ pub fn rollback_admin_router(
                     let pfs_session_id = extract_pfs_session_bind(&headers);
                     let idemp = format!("adm:dec:{raw_admin_id}:{nonce}");
                     match ctx
-                        .bft
-                        .submit_write(StateMachineCmd {
+                        .submit_scoped_cmd(StateMachineCmd {
                             idempotency_key: idemp,
                             payload: CmdPayload::RequestDecryptionGrant {
                                 admin_id: raw_admin_id,
@@ -2247,6 +2836,15 @@ pub fn rollback_admin_router(
                 let ctx = ctx_dek.clone();
                 let live_policy = Arc::clone(&live_policy);
                 async move {
+                    if ctx.scoped_app_id().is_some() {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({
+                                "error": "Validator physical DEK rotation is a Tier-1 Platform Superadmin power, not a Per-App power"
+                            })),
+                        )
+                            .into_response();
+                    }
                     let Some(policy) = live_policy.read().clone() else {
                         return (
                             StatusCode::FORBIDDEN,
@@ -2353,6 +2951,15 @@ pub fn rollback_admin_router(
                 let db = db_ban.clone();
                 let ctx = ctx_ban.clone();
                 async move {
+                    if ctx.scoped_app_id().is_some() {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({
+                                "error": "Global cluster IP/CIDR threat rules are Tier-1 Platform powers, not Per-App powers"
+                            })),
+                        )
+                            .into_response();
+                    }
                     let (adm, nonce, timestamp_ms, sig_bytes) = match verify_signed_admin_headers(
                         &db,
                         "POST /admin/v1/security/threats/ban",
@@ -2414,6 +3021,15 @@ pub fn rollback_admin_router(
                 let db = db_unban.clone();
                 let ctx = ctx_unban.clone();
                 async move {
+                    if ctx.scoped_app_id().is_some() {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({
+                                "error": "Global cluster IP/CIDR threat rules are Tier-1 Platform powers, not Per-App powers"
+                            })),
+                        )
+                            .into_response();
+                    }
                     let (adm, nonce, timestamp_ms, sig_bytes) = match verify_signed_admin_headers(
                         &db,
                         "POST /admin/v1/security/threats/unban",
@@ -2469,7 +3085,7 @@ pub fn rollback_admin_router(
 }
 
 async fn submit_gov_cmd(ctx: &AppContext, cmd: StateMachineCmd) -> Response {
-    match ctx.bft.submit_write(cmd).await {
+    match ctx.submit_scoped_cmd(cmd).await {
         Ok(CmdOutcome::GovernanceUpdated { lsn, epoch, action }) => (
             StatusCode::OK,
             Json(serde_json::json!({

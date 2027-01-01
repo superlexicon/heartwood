@@ -1119,6 +1119,305 @@ pub fn verify_revoke_admin_account_cert(
     verify_multisig_bytes(policy, &msg, &cert.approvals, "RevokeAdminAccountCert")
 }
 
+// =============================================================================
+// Dedicated Machine Side-App Governance Certificates (`service_role` & `ServicePrincipal`)
+// =============================================================================
+
+pub const SERVICE_ACCOUNT_POP_DOMAIN_BFT: &[u8] = b"HW_SERVICE_ACCOUNT_POP_V1\0";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpsertServiceRoleCert {
+    pub role_name: String,
+    pub mode: heartwood_sql::ServiceAccessMode,
+    #[serde(default)]
+    pub query_tables: Vec<String>,
+    #[serde(default)]
+    pub stream_tables: Vec<String>,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    pub key_epoch: u64,
+    pub role_x25519_pubkey_hex: String,
+    #[serde(default)]
+    pub wrapped_for_services: BTreeMap<String, String>,
+    pub reason: String,
+    pub nonce: String,
+    pub expires_at_ms: u64,
+    pub approvals: Vec<([u8; 32], Vec<u8>)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpsertServiceAccountCert {
+    pub service_id: String,
+    pub label: String,
+    pub ed25519_pubkey_hex: String,
+    pub x25519_pubkey_hex: String,
+    pub service_pop_sig_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_override: Option<heartwood_sql::ServiceAccessMode>,
+    pub service_roles: Vec<String>,
+    #[serde(default)]
+    pub extra_query_tables: Vec<String>,
+    #[serde(default)]
+    pub extra_stream_tables: Vec<String>,
+    #[serde(default)]
+    pub extra_permissions: Vec<String>,
+    /// Defaults to `0` (`@e2ee` decryption disabled unless explicitly set `> 0`!).
+    #[serde(default)]
+    pub max_decrypt_grants_per_min: u32,
+    #[serde(default)]
+    pub wrapped_role_keys: BTreeMap<String, String>,
+    pub reason: String,
+    pub nonce: String,
+    pub expires_at_ms: u64,
+    pub approvals: Vec<([u8; 32], Vec<u8>)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevokeServiceAccountCert {
+    pub service_id: String,
+    pub reason: String,
+    pub nonce: String,
+    pub expires_at_ms: u64,
+    pub approvals: Vec<([u8; 32], Vec<u8>)>,
+}
+
+pub fn canonical_service_account_pop_bytes(
+    service_id: &str,
+    ed25519_pubkey_hex: &str,
+    x25519_pubkey_hex: &str,
+) -> Vec<u8> {
+    let sid = service_id.trim().to_ascii_lowercase();
+    let ed = ed25519_pubkey_hex.trim().to_ascii_lowercase();
+    let x = x25519_pubkey_hex.trim().to_ascii_lowercase();
+    let mut buf = Vec::with_capacity(192);
+    buf.extend_from_slice(SERVICE_ACCOUNT_POP_DOMAIN_BFT);
+    for p in [sid.as_str(), ed.as_str(), x.as_str()] {
+        buf.extend_from_slice(&(p.len() as u32).to_le_bytes());
+        buf.extend_from_slice(p.as_bytes());
+    }
+    buf
+}
+
+pub fn canonical_upsert_service_role_bytes(cert: &UpsertServiceRoleCert) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(320);
+    buf.extend_from_slice(GOVERNANCE_DOMAIN_TAG);
+    buf.extend_from_slice(b"UPSERT_SERVICE_ROLE:");
+    let rname = cert.role_name.trim().to_ascii_lowercase();
+    let mode_s = cert.mode.as_str();
+    let xhex = cert.role_x25519_pubkey_hex.trim().to_ascii_lowercase();
+    for p in [rname.as_str(), mode_s, xhex.as_str()] {
+        buf.extend_from_slice(&(p.len() as u32).to_le_bytes());
+        buf.extend_from_slice(p.as_bytes());
+    }
+    buf.extend_from_slice(&cert.key_epoch.to_le_bytes());
+    for list in [&cert.query_tables, &cert.stream_tables, &cert.permissions] {
+        buf.extend_from_slice(&(list.len() as u32).to_le_bytes());
+        for item in list {
+            let clean = item.trim().to_ascii_lowercase();
+            buf.extend_from_slice(&(clean.len() as u32).to_le_bytes());
+            buf.extend_from_slice(clean.as_bytes());
+        }
+    }
+    buf.extend_from_slice(&(cert.wrapped_for_services.len() as u32).to_le_bytes());
+    for (sid, w) in &cert.wrapped_for_services {
+        let sl = sid.trim().to_ascii_lowercase();
+        buf.extend_from_slice(&(sl.len() as u32).to_le_bytes());
+        buf.extend_from_slice(sl.as_bytes());
+        buf.extend_from_slice(&(w.len() as u32).to_le_bytes());
+        buf.extend_from_slice(w.as_bytes());
+    }
+    for p in [cert.reason.as_str(), cert.nonce.as_str()] {
+        buf.extend_from_slice(&(p.len() as u32).to_le_bytes());
+        buf.extend_from_slice(p.as_bytes());
+    }
+    buf.extend_from_slice(&cert.expires_at_ms.to_le_bytes());
+    buf
+}
+
+pub fn canonical_upsert_service_account_bytes(cert: &UpsertServiceAccountCert) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(384);
+    buf.extend_from_slice(GOVERNANCE_DOMAIN_TAG);
+    buf.extend_from_slice(b"UPSERT_SERVICE_ACCOUNT:");
+    let sid = cert.service_id.trim().to_ascii_lowercase();
+    let ed = cert.ed25519_pubkey_hex.trim().to_ascii_lowercase();
+    let x = cert.x25519_pubkey_hex.trim().to_ascii_lowercase();
+    let pop = cert.service_pop_sig_hex.trim().to_ascii_lowercase();
+    let mode_tag = cert.mode_override.map(|m| m.as_str()).unwrap_or("");
+    for p in [
+        sid.as_str(),
+        cert.label.trim(),
+        ed.as_str(),
+        x.as_str(),
+        pop.as_str(),
+        mode_tag,
+    ] {
+        buf.extend_from_slice(&(p.len() as u32).to_le_bytes());
+        buf.extend_from_slice(p.as_bytes());
+    }
+    for list in [
+        &cert.service_roles,
+        &cert.extra_query_tables,
+        &cert.extra_stream_tables,
+        &cert.extra_permissions,
+    ] {
+        buf.extend_from_slice(&(list.len() as u32).to_le_bytes());
+        for item in list {
+            let clean = item.trim().to_ascii_lowercase();
+            buf.extend_from_slice(&(clean.len() as u32).to_le_bytes());
+            buf.extend_from_slice(clean.as_bytes());
+        }
+    }
+    buf.extend_from_slice(&cert.max_decrypt_grants_per_min.to_le_bytes());
+    buf.extend_from_slice(&(cert.wrapped_role_keys.len() as u32).to_le_bytes());
+    for (r, w) in &cert.wrapped_role_keys {
+        let rl = r.trim().to_ascii_lowercase();
+        buf.extend_from_slice(&(rl.len() as u32).to_le_bytes());
+        buf.extend_from_slice(rl.as_bytes());
+        buf.extend_from_slice(&(w.len() as u32).to_le_bytes());
+        buf.extend_from_slice(w.as_bytes());
+    }
+    for p in [cert.reason.as_str(), cert.nonce.as_str()] {
+        buf.extend_from_slice(&(p.len() as u32).to_le_bytes());
+        buf.extend_from_slice(p.as_bytes());
+    }
+    buf.extend_from_slice(&cert.expires_at_ms.to_le_bytes());
+    buf
+}
+
+pub fn canonical_revoke_service_account_bytes(
+    service_id: &str,
+    reason: &str,
+    nonce: &str,
+    expires_at_ms: u64,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(128 + reason.len() + nonce.len());
+    buf.extend_from_slice(GOVERNANCE_DOMAIN_TAG);
+    buf.extend_from_slice(b"REVOKE_SERVICE_ACCOUNT:");
+    let sid = service_id.trim().to_ascii_lowercase();
+    for p in [sid.as_str(), reason, nonce] {
+        buf.extend_from_slice(&(p.len() as u32).to_le_bytes());
+        buf.extend_from_slice(p.as_bytes());
+    }
+    buf.extend_from_slice(&expires_at_ms.to_le_bytes());
+    buf
+}
+
+pub fn verify_upsert_service_role_cert(
+    policy: &RollbackMultisigPolicy,
+    cert: &UpsertServiceRoleCert,
+    now_ms: u64,
+) -> Result<(Vec<[u8; 32]>, [u8; 32]), ConsensusError> {
+    let rname = cert.role_name.trim().to_ascii_lowercase();
+    if rname.is_empty()
+        || rname == "superadmin"
+        || cert.reason.trim().is_empty()
+        || cert.nonce.trim().is_empty()
+        || cert.key_epoch == 0
+    {
+        return Err(ConsensusError::InvalidVertex {
+            author: 0,
+            round: 0,
+            reason: "UpsertServiceRoleCert requires non-empty non-superadmin role_name, reason, nonce, and key_epoch >= 1".into(),
+        });
+    }
+    if cert.expires_at_ms == 0 || (now_ms > 0 && now_ms > cert.expires_at_ms) {
+        return Err(ConsensusError::InvalidVertex {
+            author: 0,
+            round: 0,
+            reason: "UpsertServiceRoleCert is missing expiration or has expired".into(),
+        });
+    }
+    let role_x25519 =
+        parse_hex_fixed_bft::<32>(&cert.role_x25519_pubkey_hex, "role_x25519_pubkey_hex")?;
+    let msg = canonical_upsert_service_role_bytes(cert);
+    let signers = verify_multisig_bytes(policy, &msg, &cert.approvals, "UpsertServiceRoleCert")?;
+    Ok((signers, role_x25519))
+}
+
+pub fn verify_upsert_service_account_cert(
+    policy: &RollbackMultisigPolicy,
+    cert: &UpsertServiceAccountCert,
+    now_ms: u64,
+) -> Result<(Vec<[u8; 32]>, [u8; 32], [u8; 32]), ConsensusError> {
+    if cert.service_id.trim().is_empty()
+        || cert.label.trim().is_empty()
+        || (cert.service_roles.is_empty() && cert.mode_override.is_none())
+        || cert
+            .service_roles
+            .iter()
+            .any(|r| r.trim().is_empty() || r.trim().eq_ignore_ascii_case("superadmin"))
+        || cert.reason.trim().is_empty()
+        || cert.nonce.trim().is_empty()
+    {
+        return Err(ConsensusError::InvalidVertex {
+            author: 0,
+            round: 0,
+            reason: "UpsertServiceAccountCert requires non-empty service_id, label, non-superadmin service_roles (or mode_override), reason, and nonce".into(),
+        });
+    }
+    if cert.expires_at_ms == 0 || (now_ms > 0 && now_ms > cert.expires_at_ms) {
+        return Err(ConsensusError::InvalidVertex {
+            author: 0,
+            round: 0,
+            reason: "UpsertServiceAccountCert is missing expiration or has expired".into(),
+        });
+    }
+    let ed_pk = parse_hex_fixed_bft::<32>(&cert.ed25519_pubkey_hex, "service ed25519_pubkey_hex")?;
+    let x_pk = parse_hex_fixed_bft::<32>(&cert.x25519_pubkey_hex, "service x25519_pubkey_hex")?;
+    let pop_sig = parse_hex_fixed_bft::<64>(&cert.service_pop_sig_hex, "service_pop_sig_hex")?;
+    let pop_msg = canonical_service_account_pop_bytes(
+        &cert.service_id,
+        &cert.ed25519_pubkey_hex,
+        &cert.x25519_pubkey_hex,
+    );
+    UnparsedPublicKey::new(&ED25519, &ed_pk)
+        .verify(&pop_msg, &pop_sig)
+        .map_err(|_| ConsensusError::InvalidVertex {
+            author: 0,
+            round: 0,
+            reason: format!(
+                "Service principal '{}' Ed25519 proof-of-possession signature verification failed",
+                cert.service_id
+            ),
+        })?;
+    let msg = canonical_upsert_service_account_bytes(cert);
+    let signers =
+        verify_multisig_bytes(policy, &msg, &cert.approvals, "UpsertServiceAccountCert")?;
+    Ok((signers, ed_pk, x_pk))
+}
+
+pub fn verify_revoke_service_account_cert(
+    policy: &RollbackMultisigPolicy,
+    cert: &RevokeServiceAccountCert,
+    now_ms: u64,
+) -> Result<Vec<[u8; 32]>, ConsensusError> {
+    if cert.service_id.trim().is_empty()
+        || cert.reason.trim().is_empty()
+        || cert.nonce.trim().is_empty()
+    {
+        return Err(ConsensusError::InvalidVertex {
+            author: 0,
+            round: 0,
+            reason: "RevokeServiceAccountCert requires non-empty service_id, reason, and nonce"
+                .into(),
+        });
+    }
+    if cert.expires_at_ms == 0 || (now_ms > 0 && now_ms > cert.expires_at_ms) {
+        return Err(ConsensusError::InvalidVertex {
+            author: 0,
+            round: 0,
+            reason: "RevokeServiceAccountCert is missing expiration or has expired".into(),
+        });
+    }
+    let msg = canonical_revoke_service_account_bytes(
+        &cert.service_id,
+        &cert.reason,
+        &cert.nonce,
+        cert.expires_at_ms,
+    );
+    verify_multisig_bytes(policy, &msg, &cert.approvals, "RevokeServiceAccountCert")
+}
+
 pub fn verify_destructive_ddl_cert(
     policy: &RollbackMultisigPolicy,
     cert: &DestructiveDdlCert,
@@ -1263,6 +1562,561 @@ pub fn canonical_key_reset_cert_bytes(
     }
     buf.extend_from_slice(&expires_at_ms.to_le_bytes());
     buf
+}
+
+fn default_true_bft() -> bool {
+    true
+}
+
+/// Returns the isolated cryptographic platform scope (`"<platform>::app::<app_id>"`) used for
+/// Per-App `M_app`-of-`N_app` Superadmin PoPs and `RotateSuperadminsCert` inside a virtual-hosted app.
+pub fn app_scoped_platform_id(cluster_platform: &str, app_id: &str) -> String {
+    format!(
+        "{}::app::{}",
+        cluster_platform.trim(),
+        app_id.trim().to_ascii_lowercase()
+    )
+}
+
+/// Computes the canonical `Ed25519` Proof-of-Possession bytes signed by each initial or rotated
+/// Per-App Superadmin key for `app_id` on `cluster_platform`.
+pub fn canonical_app_superadmin_pop_bytes(
+    cluster_platform: &str,
+    app_id: &str,
+    label: &str,
+    pubkey_hex: &str,
+) -> Vec<u8> {
+    let scoped_plat = app_scoped_platform_id(cluster_platform, app_id);
+    let lbl = label.trim();
+    let pk_low = pubkey_hex.trim().to_ascii_lowercase();
+    let mut pop_msg = Vec::with_capacity(144);
+    pop_msg.extend_from_slice(SUPERADMIN_POP_DOMAIN_BFT);
+    for part in [scoped_plat.as_str(), lbl, pk_low.as_str()] {
+        let b = part.as_bytes();
+        pop_msg.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        pop_msg.extend_from_slice(b);
+    }
+    pop_msg
+}
+
+/// Tier-1 Platform `M_plat`-of-`N_plat` Superadmin certificate deploying an isolated virtual-hosted
+/// `.hws` application (`data/apps/<app_id>/`) with PoP-verified `M_app`-of-`N_app` App Superadmins.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeployHostedAppCert {
+    pub platform: String,
+    pub app_id: String,
+    pub display_name: String,
+    pub domains: Vec<String>,
+    pub hws_source: String,
+    /// When `true` (default for external tenants), Platform Superadmins can never override or
+    /// replace this app's `M_app`-of-`N_app` App Superadmin keys.
+    #[serde(default = "default_true_bft")]
+    pub sovereign_governance: bool,
+    pub max_rps_quota: Option<u32>,
+    #[serde(default)]
+    pub allowed_cors_origins: Vec<String>,
+    pub app_superadmin_threshold: usize,
+    pub app_superadmins: Vec<CertifiedSuperadminSpec>,
+    #[serde(default)]
+    pub allow_superadmin_key_reset: bool,
+    #[serde(default = "default_true_bft")]
+    pub require_encrypted_payloads: bool,
+    #[serde(default)]
+    pub online_rollback_max_events: Option<u64>,
+    pub reason: String,
+    pub nonce: String,
+    pub expires_at_ms: u64,
+    pub approvals: Vec<([u8; 32], Vec<u8>)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum HostedAppLifecycleOp {
+    Suspend,
+    Resume,
+    UpdateQuotaAndDomains {
+        domains: Vec<String>,
+        max_rps_quota: Option<u32>,
+    },
+    RetireAndZeroWipe,
+    /// Permitted ONLY when the app was deployed with `sovereign_governance == false`.
+    RecoverAppSuperadmins {
+        new_threshold: usize,
+        new_superadmins: Vec<CertifiedSuperadminSpec>,
+    },
+}
+
+/// Tier-1 Platform `M_plat`-of-`N_plat` Superadmin infrastructure lifecycle certificate for `app_id`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostedAppLifecycleCert {
+    pub platform: String,
+    pub app_id: String,
+    pub operation: HostedAppLifecycleOp,
+    pub reason: String,
+    pub nonce: String,
+    pub expires_at_ms: u64,
+    pub approvals: Vec<([u8; 32], Vec<u8>)>,
+}
+
+/// Tier-2 Per-App `M_app`-of-`N_app` App Superadmin live zero-downtime `.hws` schema upgrade certificate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpgradeHostedAppSchemaCert {
+    pub app_id: String,
+    pub next_schema_epoch: u64,
+    pub new_hws_source: String,
+    #[serde(default)]
+    pub migration_sql: Vec<String>,
+    pub reason: String,
+    pub nonce: String,
+    pub expires_at_ms: u64,
+    pub approvals: Vec<([u8; 32], Vec<u8>)>,
+}
+
+/// Tier-2 Per-App `M_app`-of-`N_app` App Superadmin atomic `BLAKE3` Static Web/WASM Bundle release certificate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublishHostedAppStaticBundleCert {
+    pub app_id: String,
+    pub bundle: heartwood_storage::StaticWebBundleManifest,
+    pub reason: String,
+    pub nonce: String,
+    pub expires_at_ms: u64,
+    pub approvals: Vec<([u8; 32], Vec<u8>)>,
+}
+
+pub fn canonical_deploy_hosted_app_bytes(cert: &DeployHostedAppCert) -> Vec<u8> {
+    let mut h = blake3::Hasher::new();
+    h.update(GOVERNANCE_DOMAIN_TAG);
+    h.update(b"DEPLOY_HOSTED_APP_V1\0");
+    let app_low = cert.app_id.trim().to_ascii_lowercase();
+    for s in [
+        cert.platform.trim(),
+        app_low.as_str(),
+        cert.display_name.trim(),
+        cert.reason.as_str(),
+        cert.nonce.as_str(),
+    ] {
+        h.update(&(s.len() as u32).to_le_bytes());
+        h.update(s.as_bytes());
+    }
+    h.update(&(cert.domains.len() as u32).to_le_bytes());
+    for d in &cert.domains {
+        let dl = d.trim().trim_end_matches('.').to_ascii_lowercase();
+        h.update(&(dl.len() as u32).to_le_bytes());
+        h.update(dl.as_bytes());
+    }
+    h.update(blake3::hash(cert.hws_source.as_bytes()).as_bytes());
+    h.update(&[
+        u8::from(cert.sovereign_governance),
+        u8::from(cert.max_rps_quota.is_some()),
+        u8::from(cert.allow_superadmin_key_reset),
+        u8::from(cert.require_encrypted_payloads),
+        u8::from(cert.online_rollback_max_events.is_some()),
+    ]);
+    h.update(&cert.max_rps_quota.unwrap_or(0).to_le_bytes());
+    h.update(&cert.online_rollback_max_events.unwrap_or(0).to_le_bytes());
+    h.update(&(cert.allowed_cors_origins.len() as u32).to_le_bytes());
+    for o in &cert.allowed_cors_origins {
+        h.update(&(o.len() as u32).to_le_bytes());
+        h.update(o.as_bytes());
+    }
+    h.update(&(cert.app_superadmin_threshold as u32).to_le_bytes());
+    h.update(&(cert.app_superadmins.len() as u32).to_le_bytes());
+    for sa in &cert.app_superadmins {
+        for p in [&sa.label, &sa.pubkey_hex, &sa.pop_sig_hex] {
+            h.update(&(p.len() as u32).to_le_bytes());
+            h.update(p.as_bytes());
+        }
+    }
+    h.update(&cert.expires_at_ms.to_le_bytes());
+    h.finalize().as_bytes().to_vec()
+}
+
+pub fn canonical_hosted_app_lifecycle_bytes(cert: &HostedAppLifecycleCert) -> Vec<u8> {
+    let mut h = blake3::Hasher::new();
+    h.update(GOVERNANCE_DOMAIN_TAG);
+    h.update(b"HOSTED_APP_LIFECYCLE_V1\0");
+    let app_low = cert.app_id.trim().to_ascii_lowercase();
+    for s in [
+        cert.platform.trim(),
+        app_low.as_str(),
+        cert.reason.as_str(),
+        cert.nonce.as_str(),
+    ] {
+        h.update(&(s.len() as u32).to_le_bytes());
+        h.update(s.as_bytes());
+    }
+    match &cert.operation {
+        HostedAppLifecycleOp::Suspend => {
+            h.update(b"OP:SUSPEND");
+        }
+        HostedAppLifecycleOp::Resume => {
+            h.update(b"OP:RESUME");
+        }
+        HostedAppLifecycleOp::RetireAndZeroWipe => {
+            h.update(b"OP:RETIRE_AND_WIPE");
+        }
+        HostedAppLifecycleOp::UpdateQuotaAndDomains {
+            domains,
+            max_rps_quota,
+        } => {
+            h.update(b"OP:UPDATE_QUOTA_DOMAINS");
+            h.update(&(domains.len() as u32).to_le_bytes());
+            for d in domains {
+                let dl = d.trim().trim_end_matches('.').to_ascii_lowercase();
+                h.update(&(dl.len() as u32).to_le_bytes());
+                h.update(dl.as_bytes());
+            }
+            h.update(&[u8::from(max_rps_quota.is_some())]);
+            h.update(&max_rps_quota.unwrap_or(0).to_le_bytes());
+        }
+        HostedAppLifecycleOp::RecoverAppSuperadmins {
+            new_threshold,
+            new_superadmins,
+        } => {
+            h.update(b"OP:RECOVER_APP_SUPERADMINS");
+            h.update(&(*new_threshold as u32).to_le_bytes());
+            h.update(&(new_superadmins.len() as u32).to_le_bytes());
+            for sa in new_superadmins {
+                for p in [&sa.label, &sa.pubkey_hex, &sa.pop_sig_hex] {
+                    h.update(&(p.len() as u32).to_le_bytes());
+                    h.update(p.as_bytes());
+                }
+            }
+        }
+    }
+    h.update(&cert.expires_at_ms.to_le_bytes());
+    h.finalize().as_bytes().to_vec()
+}
+
+pub fn canonical_upgrade_hosted_app_schema_bytes(cert: &UpgradeHostedAppSchemaCert) -> Vec<u8> {
+    let mut h = blake3::Hasher::new();
+    h.update(GOVERNANCE_DOMAIN_TAG);
+    h.update(b"UPGRADE_HOSTED_APP_SCHEMA_V1\0");
+    let app_low = cert.app_id.trim().to_ascii_lowercase();
+    for s in [app_low.as_str(), cert.reason.as_str(), cert.nonce.as_str()] {
+        h.update(&(s.len() as u32).to_le_bytes());
+        h.update(s.as_bytes());
+    }
+    h.update(&cert.next_schema_epoch.to_le_bytes());
+    h.update(blake3::hash(cert.new_hws_source.as_bytes()).as_bytes());
+    h.update(&(cert.migration_sql.len() as u32).to_le_bytes());
+    for sql in &cert.migration_sql {
+        h.update(blake3::hash(sql.as_bytes()).as_bytes());
+    }
+    h.update(&cert.expires_at_ms.to_le_bytes());
+    h.finalize().as_bytes().to_vec()
+}
+
+pub fn canonical_publish_hosted_app_static_bundle_bytes(
+    cert: &PublishHostedAppStaticBundleCert,
+) -> Vec<u8> {
+    let mut h = blake3::Hasher::new();
+    h.update(GOVERNANCE_DOMAIN_TAG);
+    h.update(b"PUBLISH_HOSTED_APP_STATIC_BUNDLE_V1\0");
+    let app_low = cert.app_id.trim().to_ascii_lowercase();
+    for s in [app_low.as_str(), cert.reason.as_str(), cert.nonce.as_str()] {
+        h.update(&(s.len() as u32).to_le_bytes());
+        h.update(s.as_bytes());
+    }
+    h.update(&cert.bundle.release_epoch.to_le_bytes());
+    h.update(&(cert.bundle.files.len() as u32).to_le_bytes());
+    for (path, entry) in &cert.bundle.files {
+        for p in [
+            path.as_str(),
+            entry.content_type.as_str(),
+            entry.blake3_hex.as_str(),
+            entry.cache_control.as_str(),
+            entry.blob_manifest.blob_id.as_str(),
+            entry.blob_manifest.mime_type.as_str(),
+        ] {
+            h.update(&(p.len() as u32).to_le_bytes());
+            h.update(p.as_bytes());
+        }
+        h.update(&entry.size_bytes.to_le_bytes());
+        h.update(&entry.blob_manifest.total_size.to_le_bytes());
+        h.update(&(entry.blob_manifest.chunk_hashes.len() as u32).to_le_bytes());
+        for ch in &entry.blob_manifest.chunk_hashes {
+            h.update(&(ch.len() as u32).to_le_bytes());
+            h.update(ch.as_bytes());
+        }
+    }
+    let fb = cert.bundle.spa_fallback_path.as_deref().unwrap_or("");
+    h.update(&(fb.len() as u32).to_le_bytes());
+    h.update(fb.as_bytes());
+    let csp = cert.bundle.content_security_policy.as_deref().unwrap_or("");
+    h.update(&(csp.len() as u32).to_le_bytes());
+    h.update(csp.as_bytes());
+    h.update(&cert.expires_at_ms.to_le_bytes());
+    h.finalize().as_bytes().to_vec()
+}
+
+fn verify_app_superadmin_specs(
+    cluster_platform: &str,
+    app_id: &str,
+    threshold: usize,
+    specs: &[CertifiedSuperadminSpec],
+) -> Result<Vec<[u8; 32]>, ConsensusError> {
+    let n = specs.len();
+    if n < 2 || threshold < 2 || threshold > n {
+        return Err(ConsensusError::InvalidVertex {
+            author: 0,
+            round: 0,
+            reason: format!(
+                "Hosted app '{app_id}' superadmin policy requires N >= 2 and 2 <= M <= N (got M={threshold}, N={n})"
+            ),
+        });
+    }
+    let mut pks = Vec::with_capacity(n);
+    let mut labels = Vec::with_capacity(n);
+    for sa in specs {
+        let lbl = sa.label.trim();
+        if lbl.is_empty() || labels.iter().any(|l: &String| l.eq_ignore_ascii_case(lbl)) {
+            return Err(ConsensusError::InvalidVertex {
+                author: 0,
+                round: 0,
+                reason: format!("Invalid or duplicate app superadmin label '{lbl}'"),
+            });
+        }
+        labels.push(lbl.to_string());
+        let pk = parse_hex_fixed_bft::<32>(&sa.pubkey_hex, "app superadmin pubkey")?;
+        if pks.contains(&pk) {
+            return Err(ConsensusError::InvalidVertex {
+                author: 0,
+                round: 0,
+                reason: format!("Duplicate app superadmin public key for '{lbl}'"),
+            });
+        }
+        let sig = parse_hex_fixed_bft::<64>(&sa.pop_sig_hex, "app superadmin pop_sig")?;
+        let pop_msg =
+            canonical_app_superadmin_pop_bytes(cluster_platform, app_id, lbl, &sa.pubkey_hex);
+        UnparsedPublicKey::new(&ED25519, &pk)
+            .verify(&pop_msg, &sig)
+            .map_err(|_| ConsensusError::InvalidVertex {
+                author: 0,
+                round: 0,
+                reason: format!(
+                    "App superadmin '{lbl}' PoP signature verification failed for app '{app_id}'"
+                ),
+            })?;
+        pks.push(pk);
+    }
+    Ok(pks)
+}
+
+pub fn verify_deploy_hosted_app_cert(
+    platform_policy: &RollbackMultisigPolicy,
+    expected_platform: &str,
+    cert: &DeployHostedAppCert,
+    now_ms: u64,
+) -> Result<(Vec<[u8; 32]>, Vec<[u8; 32]>), ConsensusError> {
+    let app_low = cert.app_id.trim().to_ascii_lowercase();
+    if cert.platform.trim() != expected_platform.trim() {
+        return Err(ConsensusError::InvalidVertex {
+            author: 0,
+            round: 0,
+            reason: format!(
+                "DeployHostedAppCert platform '{}' does not match cluster platform '{}'",
+                cert.platform, expected_platform
+            ),
+        });
+    }
+    if app_low.len() < 2
+        || app_low.len() > 48
+        || app_low.starts_with('_')
+        || !app_low
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return Err(ConsensusError::InvalidVertex {
+            author: 0,
+            round: 0,
+            reason: format!(
+                "Invalid app_id '{}': must be 2..=48 [a-z0-9_-] and not start with '_'",
+                cert.app_id
+            ),
+        });
+    }
+    if cert.domains.is_empty()
+        || cert.hws_source.trim().is_empty()
+        || cert.reason.trim().is_empty()
+        || cert.nonce.trim().is_empty()
+    {
+        return Err(ConsensusError::InvalidVertex {
+            author: 0,
+            round: 0,
+            reason: "DeployHostedAppCert requires non-empty domains, hws_source, reason, and nonce"
+                .into(),
+        });
+    }
+    if cert.expires_at_ms == 0 || (now_ms > 0 && now_ms > cert.expires_at_ms) {
+        return Err(ConsensusError::InvalidVertex {
+            author: 0,
+            round: 0,
+            reason: "DeployHostedAppCert is missing expiration or has expired".into(),
+        });
+    }
+    let app_sa_pks = verify_app_superadmin_specs(
+        expected_platform,
+        &app_low,
+        cert.app_superadmin_threshold,
+        &cert.app_superadmins,
+    )?;
+    let msg = canonical_deploy_hosted_app_bytes(cert);
+    let plat_signers =
+        verify_multisig_bytes(platform_policy, &msg, &cert.approvals, "DeployHostedAppCert")?;
+    Ok((plat_signers, app_sa_pks))
+}
+
+pub fn verify_hosted_app_lifecycle_cert(
+    platform_policy: &RollbackMultisigPolicy,
+    expected_platform: &str,
+    cert: &HostedAppLifecycleCert,
+    now_ms: u64,
+) -> Result<(Vec<[u8; 32]>, Option<Vec<[u8; 32]>>), ConsensusError> {
+    if cert.platform.trim() != expected_platform.trim() {
+        return Err(ConsensusError::InvalidVertex {
+            author: 0,
+            round: 0,
+            reason: format!(
+                "HostedAppLifecycleCert platform '{}' does not match cluster platform '{}'",
+                cert.platform, expected_platform
+            ),
+        });
+    }
+    if cert.app_id.trim().is_empty()
+        || cert.reason.trim().is_empty()
+        || cert.nonce.trim().is_empty()
+    {
+        return Err(ConsensusError::InvalidVertex {
+            author: 0,
+            round: 0,
+            reason: "HostedAppLifecycleCert requires non-empty app_id, reason, and nonce".into(),
+        });
+    }
+    if cert.expires_at_ms == 0 || (now_ms > 0 && now_ms > cert.expires_at_ms) {
+        return Err(ConsensusError::InvalidVertex {
+            author: 0,
+            round: 0,
+            reason: "HostedAppLifecycleCert is missing expiration or has expired".into(),
+        });
+    }
+    let recovered_pks = if let HostedAppLifecycleOp::RecoverAppSuperadmins {
+        new_threshold,
+        ref new_superadmins,
+    } = cert.operation
+    {
+        let app_low = cert.app_id.trim().to_ascii_lowercase();
+        Some(verify_app_superadmin_specs(
+            expected_platform,
+            &app_low,
+            new_threshold,
+            new_superadmins,
+        )?)
+    } else {
+        None
+    };
+    let msg = canonical_hosted_app_lifecycle_bytes(cert);
+    let signers = verify_multisig_bytes(
+        platform_policy,
+        &msg,
+        &cert.approvals,
+        "HostedAppLifecycleCert",
+    )?;
+    Ok((signers, recovered_pks))
+}
+
+pub fn verify_upgrade_hosted_app_schema_cert(
+    app_policy: &RollbackMultisigPolicy,
+    expected_app_id: &str,
+    cert: &UpgradeHostedAppSchemaCert,
+    now_ms: u64,
+) -> Result<Vec<[u8; 32]>, ConsensusError> {
+    if !cert
+        .app_id
+        .trim()
+        .eq_ignore_ascii_case(expected_app_id.trim())
+    {
+        return Err(ConsensusError::InvalidVertex {
+            author: 0,
+            round: 0,
+            reason: format!(
+                "UpgradeHostedAppSchemaCert app_id '{}' does not match target app '{expected_app_id}'",
+                cert.app_id
+            ),
+        });
+    }
+    if cert.new_hws_source.trim().is_empty()
+        || cert.reason.trim().is_empty()
+        || cert.nonce.trim().is_empty()
+    {
+        return Err(ConsensusError::InvalidVertex {
+            author: 0,
+            round: 0,
+            reason: "UpgradeHostedAppSchemaCert requires non-empty new_hws_source, reason, and nonce"
+                .into(),
+        });
+    }
+    if cert.expires_at_ms == 0 || (now_ms > 0 && now_ms > cert.expires_at_ms) {
+        return Err(ConsensusError::InvalidVertex {
+            author: 0,
+            round: 0,
+            reason: "UpgradeHostedAppSchemaCert is missing expiration or has expired".into(),
+        });
+    }
+    let msg = canonical_upgrade_hosted_app_schema_bytes(cert);
+    verify_multisig_bytes(
+        app_policy,
+        &msg,
+        &cert.approvals,
+        "UpgradeHostedAppSchemaCert",
+    )
+}
+
+pub fn verify_publish_hosted_app_static_bundle_cert(
+    app_policy: &RollbackMultisigPolicy,
+    expected_app_id: &str,
+    cert: &PublishHostedAppStaticBundleCert,
+    now_ms: u64,
+) -> Result<Vec<[u8; 32]>, ConsensusError> {
+    if !cert
+        .app_id
+        .trim()
+        .eq_ignore_ascii_case(expected_app_id.trim())
+    {
+        return Err(ConsensusError::InvalidVertex {
+            author: 0,
+            round: 0,
+            reason: format!(
+                "PublishHostedAppStaticBundleCert app_id '{}' does not match target app '{expected_app_id}'",
+                cert.app_id
+            ),
+        });
+    }
+    if cert.bundle.files.is_empty()
+        || cert.reason.trim().is_empty()
+        || cert.nonce.trim().is_empty()
+    {
+        return Err(ConsensusError::InvalidVertex {
+            author: 0,
+            round: 0,
+            reason: "PublishHostedAppStaticBundleCert requires >= 1 static file, reason, and nonce"
+                .into(),
+        });
+    }
+    if cert.expires_at_ms == 0 || (now_ms > 0 && now_ms > cert.expires_at_ms) {
+        return Err(ConsensusError::InvalidVertex {
+            author: 0,
+            round: 0,
+            reason: "PublishHostedAppStaticBundleCert is missing expiration or has expired".into(),
+        });
+    }
+    let msg = canonical_publish_hosted_app_static_bundle_bytes(cert);
+    verify_multisig_bytes(
+        app_policy,
+        &msg,
+        &cert.approvals,
+        "PublishHostedAppStaticBundleCert",
+    )
 }
 
 /// Shared `M`-of-`N` verifier requiring `threshold >= 2` distinct authorized superadmins.

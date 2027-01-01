@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="docs/SECURITY_AND_VERIFICATION.md"><img src="https://img.shields.io/badge/Security-All--or--Nothing_BFT-10B981?style=flat-square" alt="All-or-Nothing BFT"/></a>
-  <a href="crates/heartwood/tests/red_team_attack_gauntlet.rs"><img src="https://img.shields.io/badge/Red--Team_%26_Chaos_Tests-58%2F58_Passing-34D399?style=flat-square" alt="58/58 Tests Passing"/></a>
+  <a href="crates/heartwood/tests/red_team_attack_gauntlet.rs"><img src="https://img.shields.io/badge/Red--Team_%26_Chaos_Tests-60%2F60_Passing-34D399?style=flat-square" alt="60/60 Tests Passing"/></a>
   <a href="docs/wiki/Zero-Downtime-Zero-RTO-Zero-RPO.md"><img src="https://img.shields.io/badge/Failover_RTO-0_ms-F59E0B?style=flat-square" alt="0 ms RTO"/></a>
   <a href="docs/wiki/Zero-Downtime-Zero-RTO-Zero-RPO.md"><img src="https://img.shields.io/badge/RPO-Zero_(7--Yr_WORM)-FBBF24?style=flat-square" alt="Zero RPO"/></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Engine-100%25_Pure_Rust-38BDF8?style=flat-square" alt="100% Pure Rust"/></a>
@@ -60,6 +60,8 @@ In **Heartwood's all-peer `Mysticeti-BFT` causal DAG**, **every node is simultan
 - **Zero-Touch Rolling Upgrades & Multi-Day Self-Healing:** Restart nodes one-by-one with a new binary—each node catches up via `(f + 1)`-verified `2 MiB` MVCC snapshot & `BlobVault` chunks and executes any new migrations idempotently once.
 - **Quorum-Certified Elastic Autoscaling (`5 -> 5 + K -> 5`) With Zero Cloud API Keys:** Realtime load telemetry persisted in `SPACE_NODE_TELEMETRY` drives a Byzantine-resistant `(f + 1)` trimmed-median hysteresis controller. When sustained load exceeds threshold, `4-of-5` Core Validators co-sign an `AutoscaleLeaseCert` to wake dormant zero-secret `hwood standby-agent` Linux VMs as non-voting **Elastic Edge-Replicas**—and `heartwood-client-core` auto-discovers them via piggybacked `x-hw-topology-epoch` headers (zero manual polling), steering traffic via **Power-of-Two-Choices (P2C)** server-load + RTT balancing before draining (`RPO = 0` via `_stream_acks`) and zero-wiping back to the **5-node Core Validator floor** when load subsides.
 - **Built-In BFT-Replicated ACME v2 SSL Bot (`TLS-ALPN-01` + Route 53 Wildcards) With Zero-Downtime Hot-Swap:** Eliminates `certbot` cron jobs, Caddy, and Nginx. A single healthy Core Validator issues/renews public WebPKI certificates (port-`443` `TLS-ALPN-01` for explicit domains; BFT-delegated keyless EC2 `IMDSv2` AWS SigV4 Route 53 `DNS-01` on an isolated `Z_ACME_ONLY` `CNAME` zone for `*.yourdomain.com` wildcards), seals the TLS private key into per-node `Ed25519 -> X25519` keyboxes in `SPACE_TLS_CERTIFICATES`, and hot-swaps `ResolvesServerCert` in RAM across all `5 + K` nodes with **zero dropped `SSE` connections** and **`0 ms` HTTPS readiness** on newly awakened Elastic Replicas.
+- **Multi-App Virtual Hosting (`SNI` + `Host` `:443`), Three-Tier Cryptographic Governance & Same-Origin `BLAKE3` Static Web/WASM Hosting:** Host multiple independent `.hws` products and isolated per-app encrypted vaults (`data/apps/<app_id>/`) on one 5-node cluster—with smart multi-slot SNI SSL (platform wildcard reuse + automatic custom-domain ACME certs), RFC 9110 `421 Misdirected Request` domain-fronting immunity, separated `Platform` vs. `Per-App Superadmin` (`M_app`-of-`N_app`) vs. `Per-App Sub-Admin` governance, surgical single-app rollback (`0 ms` sibling impact), cryptographic `RetireAndZeroWipe` tenant erasure, and same-origin `BLAKE3`-verified SPA/WASM frontend delivery directly from `BlobVault`.
+- **Zero-Socket Side-App Machine Identity (`service_role` & `ServicePrincipal`) + Pure-Rust `HeartwoodServiceClient` SDK:** Connect BI/analytics readers (`mode: query_only`), DMZ webhook ingestors (`mode: mutate_only`), and settlement daemons (`mode: query_and_mutate`) over `:443` `X25519` PFS + `Ed25519` (`x-hw-service-id`)—with zero exposed TCP/JDBC database sockets, `AllOrNothing` `/sideapp/v1` symmetric-`HMAC` lockdown, recursive AST-sandboxed `SELECT` queries automatically offloaded via P2C onto Elastic Edge-Replicas, durable `_stream_acks` encrypted `SSE` changefeeds, and Structural isolation from human `/admin/v1/*` governance.
 
 ---
 
@@ -93,11 +95,13 @@ Instead of maintaining separate SQL DDL files, ORM models, REST controllers, Ope
 
 ## Quick Start: Verify Everything Locally in 60 Seconds
 
-### 1. Run the 5-Node Live Red-Team Gauntlet, Elastic Autoscaling, ACME Wildcard/P2C LB & Full 56-Test Rust Suite
+### 1. Run the 5-Node Live Red-Team Gauntlet, Elastic Autoscaling, ACME Wildcard/P2C LB, Multi-App Virtual Hosting, Side-App SDK Lockdown & Full 58-Test Rust Suite
 ```bash
 cargo test -p heartwood --test red_team_attack_gauntlet -- --nocapture --test-threads=1
 cargo test -p heartwood --test elastic_autoscale_and_standby_agent -- --nocapture --test-threads=1
 cargo test -p heartwood --test acme_wildcard_tls_and_p2c_lb -- --nocapture --test-threads=1
+cargo test -p heartwood --test multi_app_virtual_hosting_and_static_web -- --nocapture --test-threads=1
+cargo test -p heartwood --test service_sdk_and_sideapp_lockdown -- --nocapture --test-threads=1
 cargo test --workspace -- --test-threads=1
 ```
 

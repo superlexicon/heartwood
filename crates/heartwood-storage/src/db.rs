@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use heartwood_blobs::{BlobPinRecord, BlobVault, BlobVaultError};
@@ -11,16 +11,17 @@ use heartwood_sql::{
     AlterTableStmt, Catalog, QueryResultSet, SPACE_ACME_CHALLENGES, SPACE_ADMIN_ACCOUNTS,
     SPACE_ADMIN_ROLES, SPACE_AUTOSCALE_STATE, SPACE_BLOB_MANIFESTS, SPACE_CATALOG_HISTORY,
     SPACE_DECRYPTION_AUDIT, SPACE_E2EE_SCOPE_GRANTS, SPACE_FROZEN_PRINCIPALS,
-    SPACE_GOVERNANCE_POLICY, SPACE_HISTORY_ARCHIVES, SPACE_NODE_TELEMETRY, SPACE_ROLLBACK_AUDIT,
-    SPACE_SECURITY_THREATS, SPACE_TLS_CERTIFICATES, SPACE_TX_IDEMPOTENCY,
-    SPACE_TX_IDEMPOTENCY_EXPIRY, SqlError, SqlExecutor, SqlParams, Statement, TableSchema,
+    SPACE_GOVERNANCE_POLICY, SPACE_HISTORY_ARCHIVES, SPACE_HOSTED_APPS, SPACE_NODE_TELEMETRY,
+    SPACE_ROLLBACK_AUDIT, SPACE_SECURITY_THREATS, SPACE_SERVICE_ACCOUNTS, SPACE_SERVICE_ROLES,
+    SPACE_TLS_CERTIFICATES, SPACE_TX_IDEMPOTENCY, SPACE_TX_IDEMPOTENCY_EXPIRY,
+    ServiceAccessMode, SqlError, SqlExecutor, SqlParams, Statement, TableSchema,
     coerce_to_column_type, default_placeholder_for_type, format_pk_string,
     history_json_to_typed_value, insert_into_index, json_to_sql_value, parse_standalone_expr,
     row_to_redacted_json,
 };
 use heartwood_wal::{
-    PageSource, SavepointOverlay, SnapshotChunkManifest, SnapshotStagingImporter, SnapshotView,
-    StorageManager, WalError,
+    HostedVaultSnapshotMeta, PageSource, SavepointOverlay, SnapshotChunkManifest,
+    SnapshotStagingImporter, SnapshotView, StorageManager, WalError,
 };
 use std::collections::HashSet;
 use parking_lot::{Mutex, RwLock};
@@ -30,8 +31,9 @@ use tokio_stream::Stream;
 
 use crate::events::{
     AcmeChallengeKind, AcmeChallengeRecord, AutoscaleAction, AutoscaleLeaseRecord, ChangeEvent,
-    CmdOutcome, CmdPayload, HistoryArchiveSegment, NodeLoadSample, PersistedAutoscaleState,
-    PersistedClusterTlsBundle, RejectCode, SourceKind, StateMachineCmd, ThreatEnforcementAction,
+    CmdOutcome, CmdPayload, DEFAULT_ONLINE_ROLLBACK_MAX_EVENTS, DEFAULT_PLATFORM_TLS_SLOT,
+    HistoryArchiveSegment, NodeLoadSample, PersistedAutoscaleState, PersistedClusterTlsBundle,
+    PersistedHostedAppRecord, RejectCode, SourceKind, StateMachineCmd, ThreatEnforcementAction,
     ValidatorThreatObservation, canonical_acme_challenge_proof_bytes,
     canonical_acme_dns_ready_proof_bytes, canonical_acme_remove_proof_bytes,
     canonical_cluster_tls_bundle_proof_bytes, canonical_node_telemetry_proof_bytes,
@@ -316,6 +318,294 @@ impl AdminAccountRecord {
     }
 }
 
+/// Replicated dedicated non-human Side-App `service_role` in `SPACE_SERVICE_ROLES`, carrying an
+/// explicit structural `ServiceAccessMode` (`QueryOnly` | `MutateOnly` | `QueryAndMutate`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ServiceRoleRecord {
+    pub role_name: String,
+    pub mode: ServiceAccessMode,
+    pub query_tables: Vec<String>,
+    pub stream_tables: Vec<String>,
+    pub permissions: Vec<String>,
+    pub key_epoch: u64,
+    pub role_x25519_pubkey_hex: String,
+    pub wrapped_for_services: BTreeMap<String, String>,
+    #[serde(default)]
+    pub signed_cert_json: Vec<u8>,
+    pub updated_at_lsn: u64,
+    pub updated_at_hlc: u64,
+}
+
+/// Replicated non-human Side-App `ServicePrincipal` machine account in `SPACE_SERVICE_ACCOUNTS`.
+/// Strictly isolated from `SPACE_ADMIN_ACCOUNTS` (cannot hold `"superadmin"` and cannot invoke
+/// human `/admin/v1/*` or `/platform/v1/*` governance/threat-ban/account-freeze routes).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ServiceAccountRecord {
+    pub service_id: String,
+    pub label: String,
+    pub ed25519_pubkey: [u8; 32],
+    pub x25519_pubkey: [u8; 32],
+    /// Optional account-level mode ceiling (`QueryOnly` | `MutateOnly` | `QueryAndMutate`).
+    /// When `Some(m)`, restricts the service's effective mode even if assigned broader roles!
+    pub mode_override: Option<ServiceAccessMode>,
+    pub service_roles: Vec<String>,
+    #[serde(default)]
+    pub extra_query_tables: Vec<String>,
+    #[serde(default)]
+    pub extra_stream_tables: Vec<String>,
+    #[serde(default)]
+    pub extra_permissions: Vec<String>,
+    /// `@e2ee` decryption grants per minute (`0` by default = ZERO decryption capability!).
+    pub max_decrypt_grants_per_min: u32,
+    pub created_at_lsn: u64,
+    pub updated_at_lsn: u64,
+    pub revoked_at_hlc: u64,
+    pub revoked_reason: Option<String>,
+    #[serde(default)]
+    pub decrypt_window_start_ms: u64,
+    #[serde(default)]
+    pub decrypt_window_count: u32,
+}
+
+impl ServiceAccountRecord {
+    pub fn is_active(&self) -> bool {
+        self.revoked_at_hlc == 0
+    }
+
+    /// Computes the consensus-enforced `ServiceAccessMode` ceiling for this Side App.
+    pub fn effective_mode(
+        &self,
+        roles_map: &BTreeMap<String, ServiceRoleRecord>,
+    ) -> ServiceAccessMode {
+        let mut combined_opt: Option<ServiceAccessMode> = None;
+        for r in &self.service_roles {
+            if let Some(rdef) = roles_map.get(&r.to_ascii_lowercase()) {
+                combined_opt = Some(match combined_opt {
+                    None => rdef.mode,
+                    Some(prev) => prev.union(rdef.mode),
+                });
+            }
+        }
+        let base = combined_opt.unwrap_or_else(|| {
+            self.mode_override.unwrap_or_else(|| {
+                let has_q = !self.extra_query_tables.is_empty()
+                    || !self.extra_stream_tables.is_empty();
+                let has_m = !self.extra_permissions.is_empty();
+                match (has_q, has_m) {
+                    (true, false) => ServiceAccessMode::QueryOnly,
+                    (false, true) => ServiceAccessMode::MutateOnly,
+                    _ => ServiceAccessMode::QueryOnly,
+                }
+            })
+        });
+        match self.mode_override {
+            None => base,
+            Some(ServiceAccessMode::QueryOnly) => ServiceAccessMode::QueryOnly,
+            Some(ServiceAccessMode::MutateOnly) => ServiceAccessMode::MutateOnly,
+            Some(ServiceAccessMode::QueryAndMutate) => base,
+        }
+    }
+
+    pub fn effective_query_tables(
+        &self,
+        roles_map: &BTreeMap<String, ServiceRoleRecord>,
+    ) -> Vec<String> {
+        if !self.is_active() || !self.effective_mode(roles_map).allows_queries_and_streams() {
+            return Vec::new();
+        }
+        let mut out: Vec<String> = self
+            .extra_query_tables
+            .iter()
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        for r in &self.service_roles {
+            if let Some(rdef) = roles_map.get(&r.to_ascii_lowercase()) {
+                if rdef.mode.allows_queries_and_streams() {
+                    for qt in &rdef.query_tables {
+                        let clean = qt.trim().to_ascii_lowercase();
+                        if !clean.is_empty() {
+                            out.push(clean);
+                        }
+                    }
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    pub fn can_query_table(
+        &self,
+        roles_map: &BTreeMap<String, ServiceRoleRecord>,
+        table_low: &str,
+    ) -> bool {
+        if !self.is_active() || !self.effective_mode(roles_map).allows_queries_and_streams() {
+            return false;
+        }
+        let allowed = self.effective_query_tables(roles_map);
+        if allowed.iter().any(|t| t == table_low) {
+            return true;
+        }
+        // Internal underscore-prefixed system tables NEVER match wildcard `*`!
+        if table_low.starts_with('_') {
+            return false;
+        }
+        if allowed.iter().any(|t| t == "*") {
+            return true;
+        }
+        if let Some(base) = table_low.strip_suffix("_history") {
+            if !base.starts_with('_') && allowed.iter().any(|t| t == base) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn effective_stream_specs(
+        &self,
+        roles_map: &BTreeMap<String, ServiceRoleRecord>,
+    ) -> Vec<String> {
+        if !self.is_active() || !self.effective_mode(roles_map).allows_queries_and_streams() {
+            return Vec::new();
+        }
+        let mut out: Vec<String> = self
+            .extra_stream_tables
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        for r in &self.service_roles {
+            if let Some(rdef) = roles_map.get(&r.to_ascii_lowercase()) {
+                if rdef.mode.allows_queries_and_streams() {
+                    for st in &rdef.stream_tables {
+                        let clean = st.trim();
+                        if !clean.is_empty() {
+                            out.push(clean.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn effective_permissions(
+        &self,
+        roles_map: &BTreeMap<String, ServiceRoleRecord>,
+    ) -> Vec<String> {
+        if !self.is_active() {
+            return Vec::new();
+        }
+        let mode = self.effective_mode(roles_map);
+        let allow_mut = mode.allows_mutations_and_blobs();
+        let keep_perm = |p: &str| -> bool {
+            let is_read_meta = p.starts_with("sql:read_redacted:")
+                || p.starts_with("e2ee:decrypt:")
+                || p.ends_with(":decrypt");
+            if is_read_meta {
+                mode.allows_queries_and_streams()
+            } else {
+                allow_mut
+            }
+        };
+        let mut perms: Vec<String> = self
+            .extra_permissions
+            .iter()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty() && keep_perm(p))
+            .collect();
+        for r in &self.service_roles {
+            if let Some(rdef) = roles_map.get(&r.to_ascii_lowercase()) {
+                for p in &rdef.permissions {
+                    let clean = p.trim().to_ascii_lowercase();
+                    if !clean.is_empty() && keep_perm(&clean) {
+                        perms.push(clean);
+                    }
+                }
+            }
+        }
+        perms.sort();
+        perms.dedup();
+        perms
+    }
+
+    pub fn has_permission(
+        &self,
+        roles_map: &BTreeMap<String, ServiceRoleRecord>,
+        required_perm: &str,
+    ) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+        let target = required_perm.trim().to_ascii_lowercase();
+        let eff = self.effective_permissions(roles_map);
+        eff.iter().any(|held| {
+            if held == "*" || *held == target {
+                return true;
+            }
+            if let Some(prefix) = held.strip_suffix(":*") {
+                return target.starts_with(prefix)
+                    && target.as_bytes().get(prefix.len()) == Some(&b':');
+            }
+            false
+        })
+    }
+
+    pub fn satisfies_endpoint_auth(
+        &self,
+        roles_map: &BTreeMap<String, ServiceRoleRecord>,
+        is_mutation: bool,
+        any_roles: &[String],
+        required_perms: &[String],
+    ) -> Result<(), String> {
+        if !self.is_active() {
+            return Err(format!(
+                "Service principal '{}' is revoked/frozen: {}",
+                self.service_id,
+                self.revoked_reason.as_deref().unwrap_or("revoked")
+            ));
+        }
+        let mode = self.effective_mode(roles_map);
+        if is_mutation && !mode.allows_mutations_and_blobs() {
+            return Err(format!(
+                "Service principal '{}' has mode '{}' and is blocked from executing mutations",
+                self.service_id,
+                mode.as_str()
+            ));
+        }
+        if !is_mutation && !mode.allows_queries_and_streams() {
+            return Err(format!(
+                "Service principal '{}' has mode '{}' and is blocked from executing queries",
+                self.service_id,
+                mode.as_str()
+            ));
+        }
+        if !any_roles.is_empty()
+            && !any_roles.iter().any(|req| {
+                self.service_roles
+                    .iter()
+                    .any(|held| held.eq_ignore_ascii_case(req))
+            })
+        {
+            return Err(format!(
+                "Service principal '{}' lacks required service_role {:?}",
+                self.service_id, any_roles
+            ));
+        }
+        for rp in required_perms {
+            if !self.has_permission(roles_map, rp) {
+                return Err(format!(
+                    "Service principal '{}' lacks required permission '{rp}'",
+                    self.service_id
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Per-user sealed `ScopeDataKey` grant (`hw_scope_x25519_v1:...`) persisted in `SPACE_E2EE_SCOPE_GRANTS`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PrincipalScopeGrantRecord {
@@ -460,6 +750,44 @@ pub struct VerifiedAdminAccountRevoke {
 }
 
 #[derive(Debug, Clone)]
+pub struct VerifiedServiceRoleUpsert {
+    pub role_name: String,
+    pub mode: ServiceAccessMode,
+    pub query_tables: Vec<String>,
+    pub stream_tables: Vec<String>,
+    pub permissions: Vec<String>,
+    pub key_epoch: u64,
+    pub role_x25519_pubkey_hex: String,
+    pub wrapped_for_services: BTreeMap<String, String>,
+    pub reason: String,
+    pub authorized_by: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifiedServiceAccountUpsert {
+    pub service_id: String,
+    pub label: String,
+    pub ed25519_pubkey: [u8; 32],
+    pub x25519_pubkey: [u8; 32],
+    pub mode_override: Option<ServiceAccessMode>,
+    pub service_roles: Vec<String>,
+    pub extra_query_tables: Vec<String>,
+    pub extra_stream_tables: Vec<String>,
+    pub extra_permissions: Vec<String>,
+    pub max_decrypt_grants_per_min: u32,
+    pub wrapped_role_keys: BTreeMap<String, String>,
+    pub reason: String,
+    pub authorized_by: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifiedServiceAccountRevoke {
+    pub service_id: String,
+    pub reason: String,
+    pub authorized_by: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct VerifiedSuperadminRotation {
     pub epoch: u64,
     pub new_threshold: usize,
@@ -549,6 +877,30 @@ pub trait RollbackCertVerifier: Send + Sync {
         now_ms: u64,
     ) -> Result<VerifiedAdminAccountRevoke, String>;
 
+    fn verify_upsert_service_role(
+        &self,
+        _cert_bytes: &[u8],
+        _now_ms: u64,
+    ) -> Result<VerifiedServiceRoleUpsert, String> {
+        Err("Service role governance verification not configured".into())
+    }
+
+    fn verify_upsert_service_account(
+        &self,
+        _cert_bytes: &[u8],
+        _now_ms: u64,
+    ) -> Result<VerifiedServiceAccountUpsert, String> {
+        Err("Service account governance verification not configured".into())
+    }
+
+    fn verify_revoke_service_account(
+        &self,
+        _cert_bytes: &[u8],
+        _now_ms: u64,
+    ) -> Result<VerifiedServiceAccountRevoke, String> {
+        Err("Service account revocation verification not configured".into())
+    }
+
     fn verify_admin_ed25519_sig(
         &self,
         pubkey: &[u8; 32],
@@ -616,6 +968,85 @@ pub struct RollbackDryRunReport {
     pub rows_affected: u64,
 }
 
+/// Bridge registered on the Platform `HeartwoodDatabase` (`data/db/`) managing isolated per-app
+/// `HeartwoodDatabase` vaults (`data/apps/<app_id>/`), three-tier governance certificates, and
+/// deterministic chunked MVCC snapshot replication across Core Validators and Elastic Replicas.
+pub trait HostedAppVaultBridge: Send + Sync {
+    #[allow(clippy::too_many_arguments)]
+    fn validate_and_deploy_app(
+        &self,
+        cert_bytes: &[u8],
+        assigned_slot_id: u16,
+        existing_apps: &[PersistedHostedAppRecord],
+        platform_lsn: u64,
+        wave_hlc_ts: u64,
+        sync_wal: bool,
+    ) -> Result<(PersistedHostedAppRecord, u64), CmdOutcome>;
+
+    fn validate_and_manage_lifecycle(
+        &self,
+        cert_bytes: &[u8],
+        existing_apps: &[PersistedHostedAppRecord],
+        platform_lsn: u64,
+        wave_hlc_ts: u64,
+    ) -> Result<(String, Option<PersistedHostedAppRecord>, String, u64), CmdOutcome>;
+
+    fn validate_and_upgrade_schema(
+        &self,
+        app_id: &str,
+        cert_bytes: &[u8],
+        current: &PersistedHostedAppRecord,
+        platform_lsn: u64,
+        wave_hlc_ts: u64,
+        sync_wal: bool,
+    ) -> Result<(PersistedHostedAppRecord, u64), CmdOutcome>;
+
+    fn validate_and_publish_static_bundle(
+        &self,
+        app_id: &str,
+        cert_bytes: &[u8],
+        current: &PersistedHostedAppRecord,
+        platform_lsn: u64,
+        wave_hlc_ts: u64,
+    ) -> Result<
+        (
+            PersistedHostedAppRecord,
+            Vec<(heartwood_btree::BlobManifestRef, u64)>,
+        ),
+        CmdOutcome,
+    >;
+
+    fn apply_scoped_app_cmd(
+        &self,
+        app_id: &str,
+        cmd: &StateMachineCmd,
+        wave_hlc_ts: u64,
+        sync_wal: bool,
+    ) -> Result<CmdOutcome, CmdOutcome>;
+
+    fn record_wave_checkpoint(&self, platform_lsn: u64);
+
+    fn append_hosted_vaults_to_manifest(
+        &self,
+        platform_lsn: u64,
+        manifest: &mut SnapshotChunkManifest,
+    ) -> Result<(), HeartwoodDbError>;
+
+    fn read_hosted_vault_chunk(
+        &self,
+        platform_lsn: u64,
+        virtual_space_id: u32,
+        chunk_idx: u32,
+    ) -> Result<Option<Vec<u8>>, HeartwoodDbError>;
+
+    fn restore_hosted_vaults_from_import(
+        &self,
+        apps: &[PersistedHostedAppRecord],
+        metas: Vec<HostedVaultSnapshotMeta>,
+        spaces: BTreeMap<u16, BTreeMap<u32, Vec<u8>>>,
+    ) -> Result<(), HeartwoodDbError>;
+}
+
 #[derive(Clone)]
 pub struct HeartwoodDatabase {
     storage: StorageManager,
@@ -627,8 +1058,11 @@ pub struct HeartwoodDatabase {
     lsn_rx: watch::Receiver<u64>,
     idempotency_ttl_ms: Arc<AtomicU64>,
     nosql_event_ttl_ms: Arc<AtomicU64>,
+    online_rollback_max_events: Arc<AtomicU64>,
     signed_executor: Arc<RwLock<Option<Arc<dyn SignedEndpointExecutor>>>>,
     rollback_verifier: Arc<RwLock<Option<Arc<dyn RollbackCertVerifier>>>>,
+    hosted_app_bridge: Arc<RwLock<Option<Arc<dyn HostedAppVaultBridge>>>>,
+    importing_snapshot: Arc<AtomicBool>,
     /// Bounded cache of `BLAKE3` digests of `SignedEndpointCall`s already cryptographically verified
     /// once (either at HTTP ingress on Node 1 or upon `DagVertex` receipt on peers 2–5), avoiding
     /// redundant double `Ed25519` curve verification inside `apply_lock`.
@@ -698,11 +1132,33 @@ impl HeartwoodDatabase {
             lsn_rx,
             idempotency_ttl_ms: Arc::new(AtomicU64::new(DEFAULT_IDEMPOTENCY_TTL_MS)),
             nosql_event_ttl_ms: Arc::new(AtomicU64::new(DEFAULT_NOSQL_EVENT_TTL_MS)),
+            online_rollback_max_events: Arc::new(AtomicU64::new(
+                DEFAULT_ONLINE_ROLLBACK_MAX_EVENTS,
+            )),
             signed_executor: Arc::new(RwLock::new(None)),
             rollback_verifier: Arc::new(RwLock::new(None)),
+            hosted_app_bridge: Arc::new(RwLock::new(None)),
+            importing_snapshot: Arc::new(AtomicBool::new(false)),
             preverified_sig_digests: Arc::new(Mutex::new(HashSet::new())),
             read_nonce_replay: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    pub fn set_online_rollback_max_events(&self, max_events: u64) {
+        self.online_rollback_max_events
+            .store(max_events, Ordering::Release);
+    }
+
+    pub fn online_rollback_max_events(&self) -> u64 {
+        self.online_rollback_max_events.load(Ordering::Acquire)
+    }
+
+    pub fn set_hosted_app_bridge(&self, bridge: Arc<dyn HostedAppVaultBridge>) {
+        *self.hosted_app_bridge.write() = Some(bridge);
+    }
+
+    pub fn hosted_app_bridge(&self) -> Option<Arc<dyn HostedAppVaultBridge>> {
+        self.hosted_app_bridge.read().clone()
     }
 
     pub fn set_rollback_cert_verifier(&self, verifier: Arc<dyn RollbackCertVerifier>) {
@@ -779,15 +1235,76 @@ impl HeartwoodDatabase {
             .max_by_key(|c| c.expires_at_ms)
     }
 
-    /// Reads the latest `X25519`-sealed cluster WebPKI TLS certificate bundle from `SPACE_TLS_CERTIFICATES`.
+    /// Reads the latest `X25519`-sealed primary cluster WebPKI TLS certificate bundle from `SPACE_TLS_CERTIFICATES`.
     pub fn latest_cluster_tls_bundle(&self) -> Option<PersistedClusterTlsBundle> {
+        self.latest_tls_bundle_for_slot(DEFAULT_PLATFORM_TLS_SLOT)
+    }
+
+    /// Reads the latest `X25519`-sealed WebPKI TLS certificate bundle for a specific `cert_slot_id`
+    /// (`"_platform"` or `"app:<app_id>"`).
+    pub fn latest_tls_bundle_for_slot(&self, cert_slot_id: &str) -> Option<PersistedClusterTlsBundle> {
         let snap = self.storage.latest_snapshot();
         let tree = BPlusTree::new(SPACE_TLS_CERTIFICATES);
-        let root_key = encode_sortable_key(&[Value::Text("active_cluster_tls_v1".into())]);
+        let key_str = if cert_slot_id.is_empty() || cert_slot_id == DEFAULT_PLATFORM_TLS_SLOT {
+            "active_cluster_tls_v1".to_string()
+        } else {
+            format!("slot:{cert_slot_id}")
+        };
+        let root_key = encode_sortable_key(&[Value::Text(key_str)]);
         tree.get(&*snap, None, &root_key)
             .ok()
             .flatten()
             .and_then(|raw| bincode::deserialize::<PersistedClusterTlsBundle>(&raw).ok())
+    }
+
+    /// Lists all active `X25519`-sealed TLS certificate bundles across platform and hosted apps.
+    pub fn list_all_tls_bundles(&self) -> Vec<PersistedClusterTlsBundle> {
+        let snap = self.storage.latest_snapshot();
+        let tree = BPlusTree::new(SPACE_TLS_CERTIFICATES);
+        let Ok(rows) = tree.range_scan(&*snap, None, None, None) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for (_, raw) in rows {
+            if let Ok(b) = bincode::deserialize::<PersistedClusterTlsBundle>(&raw) {
+                out.push(b);
+            }
+        }
+        out
+    }
+
+    /// Lists all virtual-hosted applications registered in `SPACE_HOSTED_APPS`.
+    pub fn list_hosted_apps(&self) -> Vec<PersistedHostedAppRecord> {
+        let snap = self.storage.latest_snapshot();
+        Self::read_hosted_apps_on(&*snap, None)
+    }
+
+    /// Looks up a single virtual-hosted application by `app_id` in `SPACE_HOSTED_APPS`.
+    pub fn get_hosted_app(&self, app_id: &str) -> Option<PersistedHostedAppRecord> {
+        let snap = self.storage.latest_snapshot();
+        let tree = BPlusTree::new(SPACE_HOSTED_APPS);
+        let key = encode_sortable_key(&[Value::Text(app_id.trim().to_ascii_lowercase())]);
+        tree.get(&*snap, None, &key)
+            .ok()
+            .flatten()
+            .and_then(|raw| bincode::deserialize::<PersistedHostedAppRecord>(&raw).ok())
+    }
+
+    fn read_hosted_apps_on(
+        storage: &impl PageSource,
+        overlay: Option<&SavepointOverlay>,
+    ) -> Vec<PersistedHostedAppRecord> {
+        let tree = BPlusTree::new(SPACE_HOSTED_APPS);
+        let Ok(rows) = tree.range_scan(storage, overlay, None, None) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for (_, raw) in rows {
+            if let Ok(rec) = bincode::deserialize::<PersistedHostedAppRecord>(&raw) {
+                out.push(rec);
+            }
+        }
+        out
     }
 
     /// Lists the latest persisted load telemetry row for every reporting Core Validator and Elastic Replica.
@@ -953,6 +1470,86 @@ impl HeartwoodDatabase {
             .collect())
     }
 
+    pub fn read_all_service_roles_on(
+        source: &impl PageSource,
+        overlay: Option<&SavepointOverlay>,
+    ) -> BTreeMap<String, ServiceRoleRecord> {
+        let tree = BPlusTree::new(SPACE_SERVICE_ROLES);
+        let mut out = BTreeMap::new();
+        if let Ok(rows) = tree.range_scan(source, overlay, None, None) {
+            for (_, raw) in rows {
+                if let Ok(rec) = bincode::deserialize::<ServiceRoleRecord>(&raw) {
+                    out.insert(rec.role_name.to_ascii_lowercase(), rec);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn list_service_roles(&self) -> Result<Vec<ServiceRoleRecord>, HeartwoodDbError> {
+        let snap = self.storage.latest_snapshot();
+        Ok(Self::read_all_service_roles_on(&*snap, None)
+            .into_values()
+            .collect())
+    }
+
+    pub fn read_all_service_accounts_on(
+        source: &impl PageSource,
+        overlay: Option<&SavepointOverlay>,
+    ) -> BTreeMap<String, ServiceAccountRecord> {
+        let tree = BPlusTree::new(SPACE_SERVICE_ACCOUNTS);
+        let mut out = BTreeMap::new();
+        if let Ok(rows) = tree.range_scan(source, overlay, None, None) {
+            for (_, raw) in rows {
+                if let Ok(rec) = bincode::deserialize::<ServiceAccountRecord>(&raw) {
+                    out.insert(rec.service_id.to_ascii_lowercase(), rec);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn list_service_accounts(&self) -> Result<Vec<ServiceAccountRecord>, HeartwoodDbError> {
+        let snap = self.storage.latest_snapshot();
+        Ok(Self::read_all_service_accounts_on(&*snap, None)
+            .into_values()
+            .collect())
+    }
+
+    /// Resolves a dedicated non-human `ServiceAccountRecord` (`SPACE_SERVICE_ACCOUNTS`) by
+    /// `service_id` or 64-char hex `Ed25519` public key, honoring emergency `SPACE_FROZEN_PRINCIPALS`.
+    pub fn resolve_service_account_on(
+        &self,
+        source: &impl PageSource,
+        overlay: Option<&SavepointOverlay>,
+        id_or_pubkey_hex: &str,
+    ) -> Option<ServiceAccountRecord> {
+        let needle = id_or_pubkey_hex.trim().to_ascii_lowercase();
+        let tree = BPlusTree::new(SPACE_SERVICE_ACCOUNTS);
+        let direct_key = encode_sortable_key(&[Value::Text(needle.clone())]);
+        let apply_freeze = |mut rec: ServiceAccountRecord| -> ServiceAccountRecord {
+            if rec.is_active() {
+                if let Some(frozen) = self.get_frozen_principal(source, overlay, &rec.service_id) {
+                    rec.revoked_at_hlc = frozen.frozen_at_hlc.max(1);
+                    rec.revoked_reason = Some(format!("frozen: {}", frozen.reason));
+                }
+            }
+            rec
+        };
+        if let Ok(Some(raw)) = tree.get(source, overlay, &direct_key) {
+            if let Ok(rec) = bincode::deserialize::<ServiceAccountRecord>(&raw) {
+                return Some(apply_freeze(rec));
+            }
+        }
+        let all_svcs = Self::read_all_service_accounts_on(source, overlay);
+        if let Some(pk_bytes) = decode_hex_32_opt(&needle) {
+            if let Some(found) = all_svcs.values().find(|s| s.ed25519_pubkey == pk_bytes) {
+                return Some(apply_freeze(found.clone()));
+            }
+        }
+        None
+    }
+
     /// Resolves an Admin account by `admin_id` (case-insensitive) or by 64-char hex `Ed25519`
     /// public key, falling back cleanly to active `RollbackMultisigPolicy` superadmin pubkeys
     /// so bootstrap superadmins work seamlessly before/without explicit `UpsertAdminAccount`.
@@ -965,9 +1562,18 @@ impl HeartwoodDatabase {
         let needle = id_or_pubkey_hex.trim().to_ascii_lowercase();
         let tree = BPlusTree::new(SPACE_ADMIN_ACCOUNTS);
         let direct_key = encode_sortable_key(&[Value::Text(needle.clone())]);
+        let apply_emergency_freeze = |mut rec: AdminAccountRecord| -> AdminAccountRecord {
+            if rec.is_active() && !rec.is_superadmin() {
+                if let Some(frozen) = self.get_frozen_principal(source, overlay, &rec.admin_id) {
+                    rec.revoked_at_hlc = frozen.frozen_at_hlc.max(1);
+                    rec.revoked_reason = Some(format!("frozen: {}", frozen.reason));
+                }
+            }
+            rec
+        };
         if let Ok(Some(raw)) = tree.get(source, overlay, &direct_key) {
             if let Ok(rec) = bincode::deserialize::<AdminAccountRecord>(&raw) {
-                return Some(rec);
+                return Some(apply_emergency_freeze(rec));
             }
         }
         let all_accounts = Self::read_all_admin_accounts_on(source, overlay);
@@ -976,7 +1582,7 @@ impl HeartwoodDatabase {
                 .values()
                 .find(|a| a.ed25519_pubkey == pk_bytes)
             {
-                return Some(found.clone());
+                return Some(apply_emergency_freeze(found.clone()));
             }
         }
         // Fallback to active superadmin multisig policy pubkeys
@@ -1666,6 +2272,7 @@ impl HeartwoodDatabase {
             let exec_res = self.apply_single_cmd(
                 lsn,
                 hlc_ts,
+                sync_wal,
                 &mut event_seq,
                 &mut overlay,
                 &mut working_catalog,
@@ -1749,6 +2356,10 @@ impl HeartwoodDatabase {
 
         for (manifest, retain_until) in committed_blob_pins {
             self.blob_vault.pin_manifest(manifest, retain_until);
+        }
+
+        if let Some(bridge) = self.hosted_app_bridge() {
+            bridge.record_wave_checkpoint(lsn);
         }
 
         let _ = self.lsn_tx.send(lsn);
@@ -2705,7 +3316,25 @@ impl HeartwoodDatabase {
         &self,
         preferred_lsn: Option<u64>,
     ) -> Result<Option<(SnapshotChunkManifest, Arc<SnapshotView>)>, HeartwoodDbError> {
-        Ok(self.storage.export_chunked_manifest(preferred_lsn)?)
+        let Some((mut manifest, snap)) = self.storage.export_chunked_manifest(preferred_lsn)? else {
+            return Ok(None);
+        };
+        if let Some(bridge) = self.hosted_app_bridge() {
+            bridge.append_hosted_vaults_to_manifest(manifest.snapshot_lsn, &mut manifest)?;
+        }
+        Ok(Some((manifest, snap)))
+    }
+
+    pub fn read_hosted_app_snapshot_chunk(
+        &self,
+        snapshot_lsn: u64,
+        virtual_space_id: u32,
+        chunk_idx: u32,
+    ) -> Result<Option<Vec<u8>>, HeartwoodDbError> {
+        let Some(bridge) = self.hosted_app_bridge() else {
+            return Ok(None);
+        };
+        bridge.read_hosted_vault_chunk(snapshot_lsn, virtual_space_id, chunk_idx)
     }
 
     pub fn begin_chunked_import(
@@ -2715,10 +3344,24 @@ impl HeartwoodDatabase {
         Ok(self.storage.begin_chunked_import(manifest)?)
     }
 
+    pub fn is_importing_snapshot(&self) -> bool {
+        self.importing_snapshot.load(Ordering::Acquire)
+    }
+
     pub fn finalize_chunked_import(
         &self,
-        importer: SnapshotStagingImporter,
+        mut importer: SnapshotStagingImporter,
     ) -> Result<u64, HeartwoodDbError> {
+        struct ImportFlagGuard(Arc<AtomicBool>);
+        impl Drop for ImportFlagGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        self.importing_snapshot.store(true, Ordering::Release);
+        let _import_guard = ImportFlagGuard(Arc::clone(&self.importing_snapshot));
+
+        let (hosted_metas, hosted_spaces) = importer.take_hosted_vault_spaces();
         let lsn = self.storage.finalize_chunked_import(importer)?;
         let cat = Catalog::from_bytes_or_default(self.storage.catalog_meta().as_deref())?;
         *self.catalog.write() = Arc::new(cat);
@@ -2741,15 +3384,22 @@ impl HeartwoodDatabase {
             verifier.sync_active_security_threats(active);
         }
 
+        if let Some(bridge) = self.hosted_app_bridge() {
+            let apps = self.list_hosted_apps();
+            bridge.restore_hosted_vaults_from_import(&apps, hosted_metas, hosted_spaces)?;
+            bridge.record_wave_checkpoint(lsn);
+        }
+
         let _ = self.lsn_tx.send(lsn);
         Ok(lsn)
     }
 
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn apply_single_cmd(
         &self,
         lsn: u64,
         hlc_ts: u64,
+        sync_wal: bool,
         event_seq: &mut u32,
         overlay: &mut SavepointOverlay,
         catalog_arc: &mut Arc<Catalog>,
@@ -3173,6 +3823,15 @@ impl HeartwoodDatabase {
                         code: RejectCode::SchemaOrParseError,
                         message: e.to_string(),
                     })?;
+                let max_online = self.online_rollback_max_events.load(Ordering::Acquire);
+                if max_online > 0 && events_reversed > max_online {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::AssertionFailed,
+                        message: format!(
+                            "Online rollback wave cap exceeded: {events_reversed} row events > max {max_online} (use offline export_database_as_of to avoid noisy-neighbor wave stalls)"
+                        ),
+                    });
+                }
 
                 let audit_tree = BPlusTree::new(SPACE_ROLLBACK_AUDIT);
                 let _ = audit_tree.ensure_initialized(&self.storage, overlay);
@@ -3678,6 +4337,563 @@ impl HeartwoodDatabase {
                         lsn,
                         epoch: lsn,
                         action: format!("revoke_admin({aid_low}): {}", rev.reason),
+                    },
+                    Vec::new(),
+                    Vec::new(),
+                ))
+            }
+            CmdPayload::UpsertServiceRole { cert_bytes } => {
+                let Some(verifier) = self.rollback_cert_verifier() else {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::Unauthorized,
+                        message: "UpsertServiceRole rejected: no superadmin governance policy configured".into(),
+                    });
+                };
+                let wave_now_ms = hlc_ts >> 16;
+                let up = verifier
+                    .verify_upsert_service_role(cert_bytes, wave_now_ms)
+                    .map_err(|msg| CmdOutcome::Rejected {
+                        code: RejectCode::Unauthorized,
+                        message: msg,
+                    })?;
+                let role_low = up.role_name.trim().to_ascii_lowercase();
+                if role_low == "superadmin" {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::Unauthorized,
+                        message: "service_role cannot be named 'superadmin'".into(),
+                    });
+                }
+                if up.mode == ServiceAccessMode::MutateOnly
+                    && (!up.query_tables.is_empty() || !up.stream_tables.is_empty())
+                {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::SchemaOrParseError,
+                        message: format!(
+                            "service_role '{role_low}' is mutate_only and cannot carry query_tables or stream_tables"
+                        ),
+                    });
+                }
+                if up.mode == ServiceAccessMode::QueryOnly
+                    && up.permissions.iter().any(|p| {
+                        let pl = p.trim().to_ascii_lowercase();
+                        !pl.is_empty()
+                            && !pl.starts_with("sql:read_redacted:")
+                            && !pl.starts_with("e2ee:decrypt:")
+                            && !pl.ends_with(":decrypt")
+                    })
+                {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::SchemaOrParseError,
+                        message: format!(
+                            "service_role '{role_low}' is query_only and cannot carry mutation permissions"
+                        ),
+                    });
+                }
+
+                let tree = BPlusTree::new(SPACE_SERVICE_ROLES);
+                let _ = tree.ensure_initialized(&self.storage, overlay);
+                let key = encode_sortable_key(&[Value::Text(role_low.clone())]);
+
+                let mut merged_wrapped = tree
+                    .get(&self.storage, Some(overlay), &key)
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| bincode::deserialize::<ServiceRoleRecord>(&raw).ok())
+                    .filter(|prev| prev.key_epoch == up.key_epoch)
+                    .map(|prev| prev.wrapped_for_services)
+                    .unwrap_or_default();
+                for (sid, w) in up.wrapped_for_services {
+                    merged_wrapped.insert(sid.trim().to_ascii_lowercase(), w);
+                }
+
+                let mut q_tables: Vec<String> = up
+                    .query_tables
+                    .into_iter()
+                    .map(|t| t.trim().to_ascii_lowercase())
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                q_tables.sort();
+                q_tables.dedup();
+
+                let s_tables: Vec<String> = up
+                    .stream_tables
+                    .into_iter()
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+                    .collect();
+
+                let mut perms: Vec<String> = up
+                    .permissions
+                    .into_iter()
+                    .map(|p| p.trim().to_ascii_lowercase())
+                    .filter(|p| !p.is_empty())
+                    .collect();
+                perms.sort();
+                perms.dedup();
+
+                let rec = ServiceRoleRecord {
+                    role_name: role_low.clone(),
+                    mode: up.mode,
+                    query_tables: q_tables,
+                    stream_tables: s_tables,
+                    permissions: perms,
+                    key_epoch: up.key_epoch,
+                    role_x25519_pubkey_hex: up.role_x25519_pubkey_hex.trim().to_ascii_lowercase(),
+                    wrapped_for_services: merged_wrapped,
+                    signed_cert_json: cert_bytes.clone(),
+                    updated_at_lsn: lsn,
+                    updated_at_hlc: hlc_ts,
+                };
+                let _ = tree.insert(
+                    &self.storage,
+                    overlay,
+                    &key,
+                    &bincode::serialize(&rec).unwrap_or_default(),
+                    true,
+                );
+                Ok((
+                    CmdOutcome::GovernanceUpdated {
+                        lsn,
+                        epoch: up.key_epoch,
+                        action: format!(
+                            "upsert_service_role({role_low}, mode={}): {}",
+                            up.mode.as_str(),
+                            up.reason
+                        ),
+                    },
+                    Vec::new(),
+                    Vec::new(),
+                ))
+            }
+            CmdPayload::UpsertServiceAccount { cert_bytes } => {
+                let Some(verifier) = self.rollback_cert_verifier() else {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::Unauthorized,
+                        message: "UpsertServiceAccount rejected: no superadmin governance policy configured".into(),
+                    });
+                };
+                let wave_now_ms = hlc_ts >> 16;
+                let up = verifier
+                    .verify_upsert_service_account(cert_bytes, wave_now_ms)
+                    .map_err(|msg| CmdOutcome::Rejected {
+                        code: RejectCode::Unauthorized,
+                        message: msg,
+                    })?;
+                let sid_low = up.service_id.trim().to_ascii_lowercase();
+                if up
+                    .service_roles
+                    .iter()
+                    .any(|r| r.trim().eq_ignore_ascii_case("superadmin"))
+                {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::Unauthorized,
+                        message: "ServicePrincipal cannot be assigned 'superadmin'".into(),
+                    });
+                }
+
+                let acc_tree = BPlusTree::new(SPACE_SERVICE_ACCOUNTS);
+                let _ = acc_tree.ensure_initialized(&self.storage, overlay);
+                let key = encode_sortable_key(&[Value::Text(sid_low.clone())]);
+                let existing = acc_tree
+                    .get(&self.storage, Some(overlay), &key)
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| bincode::deserialize::<ServiceAccountRecord>(&raw).ok());
+
+                let mut norm_roles: Vec<String> = up
+                    .service_roles
+                    .into_iter()
+                    .map(|r| r.trim().to_ascii_lowercase())
+                    .filter(|r| !r.is_empty())
+                    .collect();
+                norm_roles.sort();
+                norm_roles.dedup();
+
+                let mut norm_qt: Vec<String> = up
+                    .extra_query_tables
+                    .into_iter()
+                    .map(|t| t.trim().to_ascii_lowercase())
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                norm_qt.sort();
+                norm_qt.dedup();
+
+                let norm_st: Vec<String> = up
+                    .extra_stream_tables
+                    .into_iter()
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+                    .collect();
+
+                let mut norm_perms: Vec<String> = up
+                    .extra_permissions
+                    .into_iter()
+                    .map(|p| p.trim().to_ascii_lowercase())
+                    .filter(|p| !p.is_empty())
+                    .collect();
+                norm_perms.sort();
+                norm_perms.dedup();
+
+                let rec = ServiceAccountRecord {
+                    service_id: sid_low.clone(),
+                    label: up.label.trim().to_string(),
+                    ed25519_pubkey: up.ed25519_pubkey,
+                    x25519_pubkey: up.x25519_pubkey,
+                    mode_override: up.mode_override,
+                    service_roles: norm_roles.clone(),
+                    extra_query_tables: norm_qt,
+                    extra_stream_tables: norm_st,
+                    extra_permissions: norm_perms,
+                    max_decrypt_grants_per_min: up.max_decrypt_grants_per_min,
+                    created_at_lsn: existing.as_ref().map_or(lsn, |e| e.created_at_lsn),
+                    updated_at_lsn: lsn,
+                    revoked_at_hlc: 0,
+                    revoked_reason: None,
+                    decrypt_window_start_ms: 0,
+                    decrypt_window_count: 0,
+                };
+                let _ = acc_tree.insert(
+                    &self.storage,
+                    overlay,
+                    &key,
+                    &bincode::serialize(&rec).unwrap_or_default(),
+                    true,
+                );
+
+                if !up.wrapped_role_keys.is_empty() {
+                    let role_tree = BPlusTree::new(SPACE_SERVICE_ROLES);
+                    let _ = role_tree.ensure_initialized(&self.storage, overlay);
+                    for (rname, wrapped) in up.wrapped_role_keys {
+                        let rl = rname.trim().to_ascii_lowercase();
+                        let rkey = encode_sortable_key(&[Value::Text(rl)]);
+                        if let Ok(Some(rbytes)) = role_tree.get(&self.storage, Some(overlay), &rkey)
+                        {
+                            if let Ok(mut rrec) =
+                                bincode::deserialize::<ServiceRoleRecord>(&rbytes)
+                            {
+                                rrec.wrapped_for_services.insert(sid_low.clone(), wrapped);
+                                rrec.updated_at_lsn = lsn;
+                                rrec.updated_at_hlc = hlc_ts;
+                                let _ = role_tree.insert(
+                                    &self.storage,
+                                    overlay,
+                                    &rkey,
+                                    &bincode::serialize(&rrec).unwrap_or_default(),
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                }
+
+                Ok((
+                    CmdOutcome::GovernanceUpdated {
+                        lsn,
+                        epoch: lsn,
+                        action: format!(
+                            "upsert_service({sid_low}, roles={norm_roles:?}): {}",
+                            up.reason
+                        ),
+                    },
+                    Vec::new(),
+                    Vec::new(),
+                ))
+            }
+            CmdPayload::RevokeServiceAccount { cert_bytes } => {
+                let Some(verifier) = self.rollback_cert_verifier() else {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::Unauthorized,
+                        message: "RevokeServiceAccount rejected: no superadmin governance policy configured".into(),
+                    });
+                };
+                let wave_now_ms = hlc_ts >> 16;
+                let rev = verifier
+                    .verify_revoke_service_account(cert_bytes, wave_now_ms)
+                    .map_err(|msg| CmdOutcome::Rejected {
+                        code: RejectCode::Unauthorized,
+                        message: msg,
+                    })?;
+                let sid_low = rev.service_id.trim().to_ascii_lowercase();
+                let acc_tree = BPlusTree::new(SPACE_SERVICE_ACCOUNTS);
+                let _ = acc_tree.ensure_initialized(&self.storage, overlay);
+                let key = encode_sortable_key(&[Value::Text(sid_low.clone())]);
+                let Some(mut rec) = acc_tree
+                    .get(&self.storage, Some(overlay), &key)
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| bincode::deserialize::<ServiceAccountRecord>(&raw).ok())
+                else {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::NotFound,
+                        message: format!("Unknown service principal '{sid_low}'"),
+                    });
+                };
+                rec.revoked_at_hlc = hlc_ts.max(1);
+                rec.revoked_reason = Some(rev.reason.clone());
+                rec.updated_at_lsn = lsn;
+                let _ = acc_tree.insert(
+                    &self.storage,
+                    overlay,
+                    &key,
+                    &bincode::serialize(&rec).unwrap_or_default(),
+                    true,
+                );
+
+                // Scrub revoked service principal's wrapped role keys from `SPACE_SERVICE_ROLES`
+                let role_tree = BPlusTree::new(SPACE_SERVICE_ROLES);
+                if let Ok(rows) = role_tree.range_scan(&self.storage, Some(overlay), None, None) {
+                    for (rk, rraw) in rows {
+                        if let Ok(mut rrec) = bincode::deserialize::<ServiceRoleRecord>(&rraw) {
+                            if rrec.wrapped_for_services.remove(&sid_low).is_some() {
+                                rrec.updated_at_lsn = lsn;
+                                rrec.updated_at_hlc = hlc_ts;
+                                let _ = role_tree.insert(
+                                    &self.storage,
+                                    overlay,
+                                    &rk,
+                                    &bincode::serialize(&rrec).unwrap_or_default(),
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                }
+
+                Ok((
+                    CmdOutcome::GovernanceUpdated {
+                        lsn,
+                        epoch: lsn,
+                        action: format!("revoke_service({sid_low}): {}", rev.reason),
+                    },
+                    Vec::new(),
+                    Vec::new(),
+                ))
+            }
+            CmdPayload::RequestServiceDecryptionGrant {
+                service_id,
+                target_principal_id,
+                scope_id,
+                reason,
+                nonce,
+                timestamp_ms,
+                req_bytes,
+                service_sig,
+                allowed_roles,
+                pfs_session_id,
+            } => {
+                let Some(verifier) = self.rollback_cert_verifier() else {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::Unauthorized,
+                        message: "Service decryption grant rejected: no governance policy configured".into(),
+                    });
+                };
+                if reason.trim().is_empty() {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::SchemaOrParseError,
+                        message: "Decryption grant requires a non-empty audit 'reason'".into(),
+                    });
+                }
+                let Some(mut svc) =
+                    self.resolve_service_account_on(&self.storage, Some(overlay), service_id)
+                else {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::Unauthorized,
+                        message: format!("Unknown service principal '{service_id}'"),
+                    });
+                };
+                if !svc.is_active() {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::Unauthorized,
+                        message: format!(
+                            "Service principal '{}' is revoked/frozen: {}",
+                            svc.service_id,
+                            svc.revoked_reason.as_deref().unwrap_or("revoked")
+                        ),
+                    });
+                }
+                let s_roles_map = Self::read_all_service_roles_on(&self.storage, Some(overlay));
+                if !svc.effective_mode(&s_roles_map).allows_queries_and_streams() {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::Unauthorized,
+                        message: format!(
+                            "Service principal '{}' is mutate_only and cannot request @e2ee decryption grants",
+                            svc.service_id
+                        ),
+                    });
+                }
+                if svc.max_decrypt_grants_per_min == 0 {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::Unauthorized,
+                        message: format!(
+                            "Service principal '{}' has @e2ee decryption disabled (max_decrypt_grants_per_min == 0)",
+                            svc.service_id
+                        ),
+                    });
+                }
+
+                let digest = canonical_admin_req_digest_storage(
+                    pfs_session_id.as_deref(),
+                    "POST /service/v1/e2ee/decrypt-grant",
+                    service_id,
+                    nonce,
+                    *timestamp_ms,
+                    req_bytes,
+                );
+                verifier
+                    .verify_admin_ed25519_sig(&svc.ed25519_pubkey, &digest, service_sig)
+                    .map_err(|msg| CmdOutcome::Rejected {
+                        code: RejectCode::Unauthorized,
+                        message: msg,
+                    })?;
+
+                let scope_low = scope_id.trim().to_ascii_lowercase();
+                let role_allowed_by_schema = allowed_roles.is_empty()
+                    || allowed_roles.iter().any(|ar| {
+                        svc.service_roles
+                            .iter()
+                            .any(|held| held.eq_ignore_ascii_case(ar))
+                    });
+                let authorized = role_allowed_by_schema
+                    && (svc
+                        .service_roles
+                        .iter()
+                        .any(|r| r.eq_ignore_ascii_case(&scope_low))
+                        || svc.has_permission(&s_roles_map, &format!("e2ee:decrypt:{scope_low}"))
+                        || svc.has_permission(&s_roles_map, &format!("{scope_low}:decrypt")));
+                if !authorized {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::Unauthorized,
+                        message: format!(
+                            "Service principal '{}' (service_roles={:?}) is not authorized to decrypt scope '{scope_low}'",
+                            svc.service_id, svc.service_roles
+                        ),
+                    });
+                }
+
+                let cap = svc.max_decrypt_grants_per_min;
+                let acc_tree = BPlusTree::new(SPACE_SERVICE_ACCOUNTS);
+                let acc_key = encode_sortable_key(&[Value::Text(svc.service_id.to_ascii_lowercase())]);
+                let now_ms = (hlc_ts >> 16).max(*timestamp_ms);
+                if now_ms.saturating_sub(svc.decrypt_window_start_ms) >= 60_000 {
+                    svc.decrypt_window_start_ms = now_ms;
+                    svc.decrypt_window_count = 0;
+                }
+                if svc.decrypt_window_count >= cap {
+                    let trip_msg = format!(
+                        "AUTO-FROZEN: Service principal '{}' exceeded decryption velocity circuit breaker ({cap}/min) on scope '{scope_low}'",
+                        svc.service_id
+                    );
+                    svc.revoked_at_hlc = hlc_ts.max(1);
+                    svc.revoked_reason = Some(trip_msg.clone());
+                    svc.updated_at_lsn = lsn;
+                    let _ = acc_tree.ensure_initialized(&self.storage, overlay);
+                    let _ = acc_tree.insert(
+                        &self.storage,
+                        overlay,
+                        &acc_key,
+                        &bincode::serialize(&svc).unwrap_or_default(),
+                        true,
+                    );
+
+                    *event_seq += 1;
+                    let audit = DecryptionAuditRecord {
+                        audit_lsn: lsn,
+                        seq: *event_seq,
+                        hlc_ts,
+                        admin_id: format!("service:{}", svc.service_id),
+                        admin_roles: svc.service_roles.clone(),
+                        target_principal_id: target_principal_id.clone(),
+                        scope_id: scope_low,
+                        key_epoch: 0,
+                        reason: reason.clone(),
+                        outcome: "CIRCUIT_BREAKER_AUTO_FROZEN".to_string(),
+                    };
+                    let audit_tree = BPlusTree::new(SPACE_DECRYPTION_AUDIT);
+                    let _ = audit_tree.ensure_initialized(&self.storage, overlay);
+                    let akey = encode_sortable_key(&[
+                        Value::BigInt(lsn as i64),
+                        Value::BigInt(*event_seq as i64),
+                    ]);
+                    let _ = audit_tree.insert(
+                        &self.storage,
+                        overlay,
+                        &akey,
+                        &bincode::serialize(&audit).unwrap_or_default(),
+                        true,
+                    );
+                    return Ok((
+                        CmdOutcome::DecryptionCircuitBreakerTripped {
+                            lsn,
+                            admin_id: svc.service_id,
+                            message: trip_msg,
+                        },
+                        Vec::new(),
+                        Vec::new(),
+                    ));
+                }
+                svc.decrypt_window_count += 1;
+                let _ = acc_tree.insert(
+                    &self.storage,
+                    overlay,
+                    &acc_key,
+                    &bincode::serialize(&svc).unwrap_or_default(),
+                    true,
+                );
+
+                let Some(grant) = Self::get_principal_scope_grant_on(
+                    &self.storage,
+                    Some(overlay),
+                    target_principal_id,
+                    &scope_low,
+                ) else {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::NotFound,
+                        message: format!(
+                            "No @e2ee scope grant found for principal '{target_principal_id}' on scope '{scope_low}'"
+                        ),
+                    });
+                };
+
+                *event_seq += 1;
+                let audit = DecryptionAuditRecord {
+                    audit_lsn: lsn,
+                    seq: *event_seq,
+                    hlc_ts,
+                    admin_id: format!("service:{}", svc.service_id),
+                    admin_roles: svc.service_roles.clone(),
+                    target_principal_id: target_principal_id.clone(),
+                    scope_id: scope_low.clone(),
+                    key_epoch: grant.key_epoch,
+                    reason: reason.clone(),
+                    outcome: "GRANTED".to_string(),
+                };
+                let audit_tree = BPlusTree::new(SPACE_DECRYPTION_AUDIT);
+                let _ = audit_tree.ensure_initialized(&self.storage, overlay);
+                let akey = encode_sortable_key(&[
+                    Value::BigInt(lsn as i64),
+                    Value::BigInt(*event_seq as i64),
+                ]);
+                let _ = audit_tree.insert(
+                    &self.storage,
+                    overlay,
+                    &akey,
+                    &bincode::serialize(&audit).unwrap_or_default(),
+                    true,
+                );
+
+                let sid_low = svc.service_id.to_ascii_lowercase();
+                let role_rec = s_roles_map.get(&scope_low);
+                Ok((
+                    CmdOutcome::DecryptionGrantIssued {
+                        lsn,
+                        scope_id: scope_low,
+                        key_epoch: grant.key_epoch,
+                        wrapped_scope_key: grant.wrapped_scope_key,
+                        role_wrapped_for_admin: role_rec
+                            .and_then(|r| r.wrapped_for_services.get(&sid_low).cloned()),
+                        role_wrapped_for_superadmin: None,
+                        superadmin_epoch: None,
+                        superadmin_wrapped_for_admin: None,
                     },
                     Vec::new(),
                     Vec::new(),
@@ -4726,7 +5942,14 @@ impl HeartwoodDatabase {
                     })?;
                 let tree = BPlusTree::new(SPACE_TLS_CERTIFICATES);
                 let _ = tree.ensure_initialized(&self.storage, overlay);
-                let root_key = encode_sortable_key(&[Value::Text("active_cluster_tls_v1".into())]);
+                let key_str = if bundle.cert_slot_id.is_empty()
+                    || bundle.cert_slot_id == DEFAULT_PLATFORM_TLS_SLOT
+                {
+                    "active_cluster_tls_v1".to_string()
+                } else {
+                    format!("slot:{}", bundle.cert_slot_id)
+                };
+                let root_key = encode_sortable_key(&[Value::Text(key_str)]);
                 let prev_epoch = tree
                     .get(&self.storage, Some(overlay), &root_key)
                     .ok()
@@ -4738,8 +5961,8 @@ impl HeartwoodDatabase {
                     return Err(CmdOutcome::Rejected {
                         code: RejectCode::WriteConflict,
                         message: format!(
-                            "Stale TLS bundle_epoch {} <= active bundle_epoch {}",
-                            bundle.bundle_epoch, prev_epoch
+                            "Stale TLS bundle_epoch {} <= active bundle_epoch {} for slot '{}'",
+                            bundle.bundle_epoch, prev_epoch, bundle.cert_slot_id
                         ),
                     });
                 }
@@ -4758,6 +5981,214 @@ impl HeartwoodDatabase {
                     Vec::new(),
                     Vec::new(),
                 ))
+            }
+            CmdPayload::DeployHostedApp { cert_bytes } => {
+                let Some(bridge) = self.hosted_app_bridge() else {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::SchemaOrParseError,
+                        message: "Multi-app virtual hosting bridge is not enabled on this node".into(),
+                    });
+                };
+                let existing = Self::read_hosted_apps_on(&self.storage, Some(overlay));
+                let next_slot_id = existing
+                    .iter()
+                    .map(|a| a.app_slot_id)
+                    .max()
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .filter(|&s| s <= 4095)
+                    .ok_or_else(|| CmdOutcome::Rejected {
+                        code: RejectCode::AssertionFailed,
+                        message: "Maximum hosted app slot capacity (4095) reached".into(),
+                    })?;
+                let (rec, app_lsn) = bridge.validate_and_deploy_app(
+                    cert_bytes,
+                    next_slot_id,
+                    &existing,
+                    lsn,
+                    hlc_ts,
+                    sync_wal,
+                )?;
+                let tree = BPlusTree::new(SPACE_HOSTED_APPS);
+                let _ = tree.ensure_initialized(&self.storage, overlay);
+                let key = encode_sortable_key(&[Value::Text(rec.app_id.clone())]);
+                let _ = tree.insert(
+                    &self.storage,
+                    overlay,
+                    &key,
+                    &bincode::serialize(&rec).unwrap_or_default(),
+                    true,
+                );
+                Ok((
+                    CmdOutcome::HostedAppUpdated {
+                        lsn,
+                        app_id: rec.app_id,
+                        action: "deployed".into(),
+                        app_lsn,
+                    },
+                    Vec::new(),
+                    Vec::new(),
+                ))
+            }
+            CmdPayload::ManageHostedAppLifecycle { cert_bytes } => {
+                let Some(bridge) = self.hosted_app_bridge() else {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::SchemaOrParseError,
+                        message: "Multi-app virtual hosting bridge is not enabled on this node".into(),
+                    });
+                };
+                let existing = Self::read_hosted_apps_on(&self.storage, Some(overlay));
+                let (app_id, updated_opt, action, app_lsn) =
+                    bridge.validate_and_manage_lifecycle(cert_bytes, &existing, lsn, hlc_ts)?;
+                let tree = BPlusTree::new(SPACE_HOSTED_APPS);
+                let _ = tree.ensure_initialized(&self.storage, overlay);
+                let key = encode_sortable_key(&[Value::Text(app_id.clone())]);
+                match updated_opt {
+                    Some(rec) => {
+                        let _ = tree.insert(
+                            &self.storage,
+                            overlay,
+                            &key,
+                            &bincode::serialize(&rec).unwrap_or_default(),
+                            true,
+                        );
+                    }
+                    None => {
+                        let _ = tree.delete(&self.storage, overlay, &key);
+                        // Also remove any app-specific TLS bundle slot if retired!
+                        let tls_tree = BPlusTree::new(SPACE_TLS_CERTIFICATES);
+                        let tls_key = encode_sortable_key(&[Value::Text(format!("slot:app:{app_id}"))]);
+                        let _ = tls_tree.delete(&self.storage, overlay, &tls_key);
+                    }
+                }
+                Ok((
+                    CmdOutcome::HostedAppUpdated {
+                        lsn,
+                        app_id,
+                        action,
+                        app_lsn,
+                    },
+                    Vec::new(),
+                    Vec::new(),
+                ))
+            }
+            CmdPayload::UpgradeHostedAppSchema { app_id, cert_bytes } => {
+                let Some(bridge) = self.hosted_app_bridge() else {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::SchemaOrParseError,
+                        message: "Multi-app virtual hosting bridge is not enabled on this node".into(),
+                    });
+                };
+                let app_low = app_id.trim().to_ascii_lowercase();
+                let tree = BPlusTree::new(SPACE_HOSTED_APPS);
+                let _ = tree.ensure_initialized(&self.storage, overlay);
+                let key = encode_sortable_key(&[Value::Text(app_low.clone())]);
+                let Some(current) = tree
+                    .get(&self.storage, Some(overlay), &key)
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| bincode::deserialize::<PersistedHostedAppRecord>(&raw).ok())
+                else {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::NotFound,
+                        message: format!("Hosted app '{app_low}' not found"),
+                    });
+                };
+                let (updated, app_lsn) = bridge.validate_and_upgrade_schema(
+                    &app_low,
+                    cert_bytes,
+                    &current,
+                    lsn,
+                    hlc_ts,
+                    sync_wal,
+                )?;
+                let _ = tree.insert(
+                    &self.storage,
+                    overlay,
+                    &key,
+                    &bincode::serialize(&updated).unwrap_or_default(),
+                    true,
+                );
+                Ok((
+                    CmdOutcome::HostedAppUpdated {
+                        lsn,
+                        app_id: app_low,
+                        action: format!("schema_upgraded(epoch={})", updated.schema_epoch),
+                        app_lsn,
+                    },
+                    Vec::new(),
+                    Vec::new(),
+                ))
+            }
+            CmdPayload::PublishHostedAppStaticBundle { app_id, cert_bytes } => {
+                let Some(bridge) = self.hosted_app_bridge() else {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::SchemaOrParseError,
+                        message: "Multi-app virtual hosting bridge is not enabled on this node".into(),
+                    });
+                };
+                let app_low = app_id.trim().to_ascii_lowercase();
+                let tree = BPlusTree::new(SPACE_HOSTED_APPS);
+                let _ = tree.ensure_initialized(&self.storage, overlay);
+                let key = encode_sortable_key(&[Value::Text(app_low.clone())]);
+                let Some(current) = tree
+                    .get(&self.storage, Some(overlay), &key)
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| bincode::deserialize::<PersistedHostedAppRecord>(&raw).ok())
+                else {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::NotFound,
+                        message: format!("Hosted app '{app_low}' not found"),
+                    });
+                };
+                let (updated, pins) = bridge.validate_and_publish_static_bundle(
+                    &app_low,
+                    cert_bytes,
+                    &current,
+                    lsn,
+                    hlc_ts,
+                )?;
+                let rel_ep = updated
+                    .static_web_bundle
+                    .as_ref()
+                    .map(|b| b.release_epoch)
+                    .unwrap_or(0);
+                let _ = tree.insert(
+                    &self.storage,
+                    overlay,
+                    &key,
+                    &bincode::serialize(&updated).unwrap_or_default(),
+                    true,
+                );
+                Ok((
+                    CmdOutcome::HostedAppUpdated {
+                        lsn,
+                        app_id: app_low,
+                        action: format!("static_bundle_published(epoch={rel_ep})"),
+                        app_lsn: 0,
+                    },
+                    Vec::new(),
+                    pins,
+                ))
+            }
+            CmdPayload::ScopedAppCommand {
+                app_id,
+                inner_idempotency_key,
+                inner_payload,
+            } => {
+                let Some(bridge) = self.hosted_app_bridge() else {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::SchemaOrParseError,
+                        message: "Multi-app virtual hosting bridge is not enabled on this node".into(),
+                    });
+                };
+                let inner_cmd = StateMachineCmd {
+                    idempotency_key: inner_idempotency_key.clone(),
+                    payload: (**inner_payload).clone(),
+                };
+                let out = bridge.apply_scoped_app_cmd(app_id, &inner_cmd, hlc_ts, sync_wal)?;
+                Ok((out, Vec::new(), Vec::new()))
             }
         }
     }

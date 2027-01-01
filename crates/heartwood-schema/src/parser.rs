@@ -1,7 +1,8 @@
 use crate::ast::{
     HttpMethod, HwsAtomicStmt, HwsAuth, HwsDefault, HwsEndpoint, HwsEndpointBody, HwsError,
     HwsField, HwsHistoryPolicy, HwsParamField, HwsProjection, HwsProjectionItem, HwsRole,
-    HwsSchema, HwsStream, HwsTable, HwsType, HwsValidation, to_snake_case,
+    HwsSchema, HwsServiceRole, HwsStream, HwsTable, HwsType, HwsValidation, ServiceAccessMode,
+    to_snake_case,
 };
 
 pub fn parse_hws(src: &str) -> Result<HwsSchema, HwsError> {
@@ -34,6 +35,7 @@ impl<'a> HwsParser<'a> {
         }
 
         let mut roles = Vec::new();
+        let mut service_roles = Vec::new();
         let mut principals = Vec::new();
         let mut entities = Vec::new();
         let mut projections = Vec::new();
@@ -49,6 +51,7 @@ impl<'a> HwsParser<'a> {
             let kw = self.parse_ident()?;
             match kw.as_str() {
                 "role" => roles.push(self.parse_role()?),
+                "service_role" => service_roles.push(self.parse_service_role()?),
                 "principal" => principals.push(self.parse_table(true, false)?),
                 "entity" => entities.push(self.parse_table(false, false)?),
                 "timeseries" => entities.push(self.parse_table(false, true)?),
@@ -59,7 +62,7 @@ impl<'a> HwsParser<'a> {
                     return Err(HwsError::parse_at(
                         self.src,
                         kw_pos,
-                        format!("Expected role, principal, entity, timeseries, projection, stream, or endpoint; found '{other}'"),
+                        format!("Expected role, service_role, principal, entity, timeseries, projection, stream, or endpoint; found '{other}'"),
                     ));
                 }
             }
@@ -69,6 +72,7 @@ impl<'a> HwsParser<'a> {
             name,
             version,
             roles,
+            service_roles,
             principals,
             entities,
             projections,
@@ -124,6 +128,133 @@ impl<'a> HwsParser<'a> {
         self.skip_ws_and_comments();
         let _ = self.eat_char(';');
         Ok(HwsRole { name, permissions })
+    }
+
+    fn parse_service_role(&mut self) -> Result<HwsServiceRole, HwsError> {
+        let name_pos = self.pos;
+        let name = self.parse_ident()?.to_ascii_lowercase();
+        let mut mode_opt: Option<ServiceAccessMode> = None;
+        let mut query_tables = Vec::new();
+        let mut stream_tables = Vec::new();
+        let mut permissions = Vec::new();
+
+        self.expect_char('{')?;
+        loop {
+            self.skip_ws_and_comments();
+            if self.eat_char('}') {
+                break;
+            }
+            let k_pos = self.pos;
+            let k = self.parse_ident()?.to_ascii_lowercase();
+            self.expect_char(':')?;
+            self.skip_ws_and_comments();
+            match k.as_str() {
+                "mode" | "access" => {
+                    let m_pos = self.pos;
+                    let m_raw = if self.peek_char() == Some('"') || self.peek_char() == Some('\'') {
+                        self.parse_quoted_string()?
+                    } else {
+                        self.parse_ident()?
+                    };
+                    let Some(parsed_mode) = ServiceAccessMode::from_ident(&m_raw) else {
+                        return Err(HwsError::parse_at(
+                            self.src,
+                            m_pos,
+                            format!(
+                                "Unknown service_role mode '{m_raw}' (expected query_only, mutate_only, or query_and_mutate)"
+                            ),
+                        ));
+                    };
+                    mode_opt = Some(parsed_mode);
+                }
+                "query_tables" | "read_tables" => {
+                    self.expect_char('[')?;
+                    loop {
+                        self.skip_ws_and_comments();
+                        if self.eat_char(']') {
+                            break;
+                        }
+                        let t = if self.peek_char() == Some('"') || self.peek_char() == Some('\'') {
+                            self.parse_quoted_string()?
+                        } else if self.eat_char('*') {
+                            "*".to_string()
+                        } else {
+                            self.parse_ident()?
+                        };
+                        query_tables.push(t.trim().to_string());
+                        self.skip_ws_and_comments();
+                        let _ = self.eat_char(',');
+                    }
+                }
+                "stream_tables" | "changes" => {
+                    self.expect_char('[')?;
+                    loop {
+                        self.skip_ws_and_comments();
+                        if self.eat_char(']') {
+                            break;
+                        }
+                        let t = if self.peek_char() == Some('"') || self.peek_char() == Some('\'') {
+                            self.parse_quoted_string()?
+                        } else if self.eat_char('*') {
+                            "*".to_string()
+                        } else {
+                            self.parse_ident()?
+                        };
+                        stream_tables.push(t.trim().to_string());
+                        self.skip_ws_and_comments();
+                        let _ = self.eat_char(',');
+                    }
+                }
+                "permissions" => {
+                    self.expect_char('[')?;
+                    loop {
+                        self.skip_ws_and_comments();
+                        if self.eat_char(']') {
+                            break;
+                        }
+                        let perm = if self.peek_char() == Some('"') || self.peek_char() == Some('\'') {
+                            self.parse_quoted_string()?
+                        } else {
+                            self.parse_ident()?
+                        };
+                        permissions.push(perm.trim().to_ascii_lowercase());
+                        self.skip_ws_and_comments();
+                        let _ = self.eat_char(',');
+                    }
+                }
+                other => {
+                    return Err(HwsError::parse_at(
+                        self.src,
+                        k_pos,
+                        format!(
+                            "Unexpected clause '{other}' in service_role '{name}' (expected mode, query_tables, stream_tables, or permissions)"
+                        ),
+                    ));
+                }
+            }
+            self.skip_ws_and_comments();
+            let _ = self.eat_char(';');
+            let _ = self.eat_char(',');
+        }
+        self.skip_ws_and_comments();
+        let _ = self.eat_char(';');
+
+        let Some(mode) = mode_opt else {
+            return Err(HwsError::parse_at(
+                self.src,
+                name_pos,
+                format!(
+                    "service_role '{name}' must explicitly declare `mode: query_only | mutate_only | query_and_mutate`"
+                ),
+            ));
+        };
+        Ok(HwsServiceRole {
+            name,
+            mode,
+            query_tables,
+            stream_tables,
+            permissions,
+        })
     }
 
     fn parse_e2ee_optional_roles(&mut self) -> Result<Vec<String>, HwsError> {
@@ -774,7 +905,8 @@ impl<'a> HwsParser<'a> {
         match id.as_str() {
             "public" => Ok(HwsAuth::Public),
             "principal" => Ok(HwsAuth::Principal),
-            "admin" => {
+            mode_kw @ ("admin" | "service") => {
+                let is_svc = mode_kw == "service";
                 let mut any_roles = Vec::new();
                 let mut required_permissions = Vec::new();
                 self.skip_ws_and_comments();
@@ -847,15 +979,22 @@ impl<'a> HwsParser<'a> {
                         let _ = self.eat_char(',');
                     }
                 }
-                Ok(HwsAuth::Admin {
-                    any_roles,
-                    required_permissions,
-                })
+                if is_svc {
+                    Ok(HwsAuth::Service {
+                        any_roles,
+                        required_permissions,
+                    })
+                } else {
+                    Ok(HwsAuth::Admin {
+                        any_roles,
+                        required_permissions,
+                    })
+                }
             }
             other => Err(HwsError::parse_at(
                 self.src,
                 pos,
-                format!("Expected auth mode public, principal, or admin; found '{other}'"),
+                format!("Expected auth mode public, principal, admin, or service; found '{other}'"),
             )),
         }
     }

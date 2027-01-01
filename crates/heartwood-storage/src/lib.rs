@@ -6,24 +6,29 @@ pub mod events;
 pub use db::{
     AdminAccountRecord, AdminRoleRecord, AsOfTarget, DEFAULT_OPERATIONAL_ADMIN_MAX_DECRYPT_PER_MIN,
     DecryptionAuditRecord, FrozenPrincipalRecord, HeartwoodDatabase, HeartwoodDbError,
-    HistoricalExportReport, PersistedGovernanceState, PrincipalScopeGrantRecord,
-    RollbackAuditRecord, RollbackCertVerifier, RollbackDryRunReport, SecurityThreatRecord,
-    SignedEndpointExecutor, VerifiedAccountFreeze, VerifiedAdminAccountRevoke,
-    VerifiedAdminAccountUpsert, VerifiedAdminRoleUpsert, VerifiedDestructiveDdl,
-    VerifiedRollbackMeta, VerifiedRuntimePolicy, VerifiedSuperadminRotation,
-    canonical_validator_threat_proof_bytes, validate_threat_subject,
+    HistoricalExportReport, HostedAppVaultBridge, PersistedGovernanceState,
+    PrincipalScopeGrantRecord, RollbackAuditRecord, RollbackCertVerifier, RollbackDryRunReport,
+    SecurityThreatRecord, ServiceAccountRecord, ServiceRoleRecord, SignedEndpointExecutor,
+    VerifiedAccountFreeze, VerifiedAdminAccountRevoke, VerifiedAdminAccountUpsert,
+    VerifiedAdminRoleUpsert, VerifiedDestructiveDdl, VerifiedRollbackMeta, VerifiedRuntimePolicy,
+    VerifiedServiceAccountRevoke, VerifiedServiceAccountUpsert, VerifiedServiceRoleUpsert,
+    VerifiedSuperadminRotation, canonical_validator_threat_proof_bytes, validate_threat_subject,
 };
+pub use heartwood_sql::ServiceAccessMode;
 pub use heartwood_wal::{
-    SNAPSHOT_PAGES_PER_CHUNK, SnapshotChunkManifest, SnapshotSpaceManifest,
-    SnapshotStagingImporter, SnapshotView,
+    HostedVaultSnapshotMeta, SNAPSHOT_PAGES_PER_CHUNK, SnapshotChunkManifest,
+    SnapshotSpaceManifest, SnapshotStagingImporter, SnapshotView, StorageSnapshot,
+    VIRTUAL_SPACE_LOCAL_MASK, VIRTUAL_SPACE_SLOT_SHIFT,
 };
 pub type HybridDatabase = HeartwoodDatabase;
 pub type HybridDbError = HeartwoodDbError;
 pub use events::{
     AcmeChallengeKind, AcmeChallengeRecord, AutoscaleAction, AutoscaleLeaseRecord,
-    AutoscalePolicyConfig, ChangeEvent, CmdOutcome, CmdPayload, HistoryArchiveSegment,
-    NodeLoadSample, PersistedAutoscaleState, PersistedClusterTlsBundle, RejectCode, SourceKind,
-    StandbyHostSpec, StateMachineCmd, ThreatEnforcementAction, ValidatorThreatObservation,
+    AutoscalePolicyConfig, ChangeEvent, CmdOutcome, CmdPayload,
+    DEFAULT_ONLINE_ROLLBACK_MAX_EVENTS, DEFAULT_PLATFORM_TLS_SLOT, HistoryArchiveSegment,
+    NodeLoadSample, PersistedAutoscaleState, PersistedClusterTlsBundle, PersistedHostedAppRecord,
+    RejectCode, SourceKind, StandbyHostSpec, StateMachineCmd, StaticAssetEntry,
+    StaticWebBundleManifest, ThreatEnforcementAction, ValidatorThreatObservation,
     canonical_acme_challenge_proof_bytes, canonical_acme_dns_ready_proof_bytes,
     canonical_acme_remove_proof_bytes, canonical_autoscale_lease_proof_bytes,
     canonical_cluster_tls_bundle_proof_bytes, canonical_node_telemetry_proof_bytes,

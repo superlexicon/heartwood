@@ -16,6 +16,11 @@ reqwest.workspace = true
 tonic.workspace = true
 prost.workspace = true
 tracing.workspace = true
+hex.workspace = true
+ring.workspace = true
+heartwood-bft.workspace = true
+heartwood-schema.workspace = true
+heartwood-client-core = { path = "../heartwood-client-core" }
 
 [build-dependencies]
 tonic-build.workspace = true

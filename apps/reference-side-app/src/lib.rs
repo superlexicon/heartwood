@@ -1,7 +1,66 @@
 use anyhow::Result;
 use futures_util::{StreamExt, TryStreamExt};
-use heartwood_sdk::{ChangeEventDoc, SideAppClient};
+use heartwood_sdk::{ChangeEventDoc, HeartwoodServiceClient, HttpMethod, SideAppClient};
 use uuid::Uuid;
+
+/// Production `AllOrNothing` integration worker using `HeartwoodServiceClient` (`Ed25519` Service
+/// Principal over `:443` `X25519` PFS + P2C Elastic Replica routing + durable `_stream_acks` SSE):
+/// 1. Resumes PFS-encrypted `/service/v1/changes/sse` automatically from its BFT `_stream_acks` cursor.
+/// 2. Runs an AST-sandboxed parameterized `SELECT` (`POST /service/v1/sql/query`).
+/// 3. Uploads an `Ed25519`-signed receipt blob (`POST /blobs`).
+/// 4. Invokes a compiled `.hws` `auth: service(...)` mutation endpoint and commits `ack_changes` (`RPO = 0`).
+pub async fn run_secure_service_settlement_worker(
+    client: HeartwoodServiceClient,
+    target_table: &str,
+    service_mutation_path: &str,
+    max_events: usize,
+) -> Result<usize> {
+    let mut sse = client.subscribe_changes_sse(target_table, None, None).await?;
+    let mut count = 0usize;
+    while count < max_events {
+        let Some(next_res) = sse.next().await else {
+            break;
+        };
+        let ev = next_res?;
+        if ev.op != "INSERT" {
+            continue;
+        }
+        let check = client
+            .sql_query(
+                &format!("SELECT id FROM {target_table} WHERE id = $1"),
+                serde_json::json!([ev.pk]),
+                false,
+            )
+            .await?;
+        if check.rows.is_empty() {
+            continue;
+        }
+        let receipt_bytes = serde_json::to_vec(&serde_json::json!({
+            "entity_id": ev.pk,
+            "source_lsn": ev.lsn,
+            "service_id": client.service_id(),
+        }))?;
+        let blob = client
+            .upload_blob("application/json", &receipt_bytes)
+            .await?;
+        let _ = client
+            .call_endpoint_json(
+                HttpMethod::POST,
+                service_mutation_path,
+                None,
+                Some(&serde_json::json!({
+                    "target_id": ev.pk,
+                    "receipt_blob_id": blob.blob_id,
+                })),
+            )
+            .await?;
+        let _ = client
+            .ack_changes(target_table, ev.lsn, ev.seq as u64, "")
+            .await?;
+        count += 1;
+    }
+    Ok(count)
+}
 
 /// Stateless integration Side-App worker:
 /// 1. Subscribes to `users` unified `.changes(0)` across the `5+` node Mysticeti-BFT Core API cluster

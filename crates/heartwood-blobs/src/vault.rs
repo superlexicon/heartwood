@@ -38,8 +38,9 @@ const UPLOAD_SESSION_TTL: Duration = Duration::from_secs(10 * 60);
 const ACTOR_QUOTA_WINDOW: Duration = Duration::from_secs(60);
 const MAX_CONCURRENT_UPLOAD_SESSIONS: usize = 256;
 
-/// Pluggable `Ed25519` principal / operational-admin / capability upload authenticator attached
-/// by `HeartwoodApp` so unauthenticated callers cannot exhaust validator disks via `/blobs`.
+/// Pluggable `Ed25519` principal / operational-admin / service-principal / capability authenticator
+/// attached by `HeartwoodApp` so unauthenticated callers cannot exhaust validator disks or bypass
+/// `AllOrNothing` signed read controls on `/blobs`.
 pub trait BlobUploadAuthenticator: Send + Sync + 'static {
     fn authenticate_upload<'a>(
         &'a self,
@@ -47,6 +48,15 @@ pub trait BlobUploadAuthenticator: Send + Sync + 'static {
         headers: &'a HeaderMap,
         sign_bytes: &'a [u8],
     ) -> crate::chunk_store::BoxChunkFuture<'a, Result<String, (StatusCode, String)>>;
+
+    fn authenticate_download<'a>(
+        &'a self,
+        endpoint_id: &'a str,
+        headers: &'a HeaderMap,
+        sign_bytes: &'a [u8],
+    ) -> crate::chunk_store::BoxChunkFuture<'a, Result<String, (StatusCode, String)>> {
+        self.authenticate_upload(endpoint_id, headers, sign_bytes)
+    }
 }
 
 #[derive(Debug, Error)]
@@ -185,6 +195,21 @@ impl BlobVault {
         match self.upload_auth {
             Some(ref auth) => auth
                 .authenticate_upload(endpoint_id, headers, sign_bytes)
+                .await
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn authenticate_http_download(
+        &self,
+        endpoint_id: &str,
+        headers: &HeaderMap,
+        sign_bytes: &[u8],
+    ) -> Result<Option<String>, (StatusCode, String)> {
+        match self.upload_auth {
+            Some(ref auth) => auth
+                .authenticate_download(endpoint_id, headers, sign_bytes)
                 .await
                 .map(Some),
             None => Ok(None),
@@ -1510,15 +1535,16 @@ async fn handle_get_blob(
     Query(q): Query<SignedBlobQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let has_bearer = headers.contains_key(header::AUTHORIZATION);
-    if vault.require_signed_reads && !has_bearer {
-        let (Some(exp), Some(sig)) = (q.expires, q.sig.as_deref()) else {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({ "error": "Missing signed URL query params or Authorization header" })),
-            )
-                .into_response();
-        };
+    let has_pki_or_auth_hdr = headers.contains_key("x-hw-principal-id")
+        || headers.contains_key("x-hw-admin-id")
+        || headers.contains_key("x-hw-service-id")
+        || (vault.requires_authenticated_uploads() && headers.contains_key(header::AUTHORIZATION));
+    if has_pki_or_auth_hdr {
+        let ep_id = format!("GET /blobs/{blob_id}");
+        if let Err((st, msg)) = vault.authenticate_http_download(&ep_id, &headers, b"").await {
+            return (st, Json(serde_json::json!({ "error": msg }))).into_response();
+        }
+    } else if let (Some(exp), Some(sig)) = (q.expires, q.sig.as_deref()) {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1530,15 +1556,15 @@ async fn handle_get_blob(
             )
                 .into_response();
         }
-    } else if let (Some(exp), Some(sig)) = (q.expires, q.sig.as_deref()) {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-        if let Err(e) = vault.verify_signed_download(&blob_id, exp, sig, now_ms) {
+    } else if vault.require_signed_reads {
+        let allow_dev_bearer =
+            !vault.requires_authenticated_uploads() && headers.contains_key(header::AUTHORIZATION);
+        if !allow_dev_bearer {
             return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({ "error": e.to_string() })),
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({
+                    "error": "Missing Ed25519 signature headers or signed URL query params"
+                })),
             )
                 .into_response();
         }

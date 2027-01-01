@@ -17,8 +17,9 @@ pub use page::{
     WalError,
 };
 pub use pool::{
-    PageSource, SNAPSHOT_PAGES_PER_CHUNK, SnapshotChunkManifest, SnapshotSpaceManifest,
-    SnapshotStagingImporter, SnapshotView, StorageManager, StorageSnapshot,
+    HostedVaultSnapshotMeta, PageSource, SNAPSHOT_PAGES_PER_CHUNK, SnapshotChunkManifest,
+    SnapshotSpaceManifest, SnapshotStagingImporter, SnapshotView, StorageManager, StorageSnapshot,
+    VIRTUAL_SPACE_LOCAL_MASK, VIRTUAL_SPACE_SLOT_SHIFT,
 };
 pub use wal::{RecoveredWalState, RedoWal};
 

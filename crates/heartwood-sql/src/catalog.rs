@@ -22,7 +22,61 @@ pub const SPACE_NODE_TELEMETRY: u32 = 16;
 pub const SPACE_AUTOSCALE_STATE: u32 = 17;
 pub const SPACE_ACME_CHALLENGES: u32 = 18;
 pub const SPACE_TLS_CERTIFICATES: u32 = 19;
+pub const SPACE_HOSTED_APPS: u32 = 20;
+pub const SPACE_SERVICE_ROLES: u32 = 21;
+pub const SPACE_SERVICE_ACCOUNTS: u32 = 22;
 pub const FIRST_USER_SPACE_ID: u32 = 100;
+
+/// Consensus-enforced structural blast-radius mode for non-human Side-App `service_role`s and
+/// `ServicePrincipal` accounts (`SPACE_SERVICE_ROLES` / `SPACE_SERVICE_ACCOUNTS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceAccessMode {
+    /// May execute `POST /service/v1/sql/query` (`SELECT` only) and `/service/v1/changes/*` streams
+    /// (plus `_stream_acks` checkpointing); hard-blocked from all `.hws` mutations & `/blobs` uploads.
+    QueryOnly,
+    /// May ONLY invoke allowlisted `.hws` `auth: service(...)` mutation endpoints (and `/blobs` if
+    /// granted `blobs:write`); hard-blocked from all `SELECT` queries and changefeed reads.
+    MutateOnly,
+    /// May execute both allowlisted table `SELECT`s/changefeeds and allowlisted `.hws` service mutations.
+    QueryAndMutate,
+}
+
+impl ServiceAccessMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::QueryOnly => "query_only",
+            Self::MutateOnly => "mutate_only",
+            Self::QueryAndMutate => "query_and_mutate",
+        }
+    }
+
+    pub fn from_ident(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "query_only" | "read_only" | "readonly" => Some(Self::QueryOnly),
+            "mutate_only" | "write_only" | "writeonly" => Some(Self::MutateOnly),
+            "query_and_mutate" | "read_write" | "readwrite" => Some(Self::QueryAndMutate),
+            _ => None,
+        }
+    }
+
+    pub fn allows_queries_and_streams(self) -> bool {
+        matches!(self, Self::QueryOnly | Self::QueryAndMutate)
+    }
+
+    pub fn allows_mutations_and_blobs(self) -> bool {
+        matches!(self, Self::MutateOnly | Self::QueryAndMutate)
+    }
+
+    /// Combines multiple assigned `service_role` modes into the union of their capabilities.
+    pub fn union(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::QueryOnly, Self::QueryOnly) => Self::QueryOnly,
+            (Self::MutateOnly, Self::MutateOnly) => Self::MutateOnly,
+            _ => Self::QueryAndMutate,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ColumnSchema {

@@ -20,6 +20,8 @@ struct CheckpointManifest {
 }
 
 pub const SNAPSHOT_PAGES_PER_CHUNK: u32 = 256; // 256 * 8 KiB = 2 MiB per snapshot transfer chunk
+pub const VIRTUAL_SPACE_SLOT_SHIFT: u32 = 20;
+pub const VIRTUAL_SPACE_LOCAL_MASK: u32 = (1 << VIRTUAL_SPACE_SLOT_SHIFT) - 1;
 const MAX_RETAINED_RECENT_SNAPSHOTS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,11 +32,22 @@ pub struct SnapshotSpaceManifest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedVaultSnapshotMeta {
+    pub app_id: String,
+    pub app_slot_id: u16,
+    pub app_lsn: u64,
+    pub app_hlc_ts: u64,
+    pub catalog_meta: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotChunkManifest {
     pub snapshot_lsn: u64,
     pub snapshot_hlc_ts: u64,
     pub catalog_meta: Option<Vec<u8>>,
     pub spaces: Vec<SnapshotSpaceManifest>,
+    #[serde(default)]
+    pub hosted_vaults: Vec<HostedVaultSnapshotMeta>,
     pub root_blake3: [u8; 32],
 }
 
@@ -61,6 +74,27 @@ impl SnapshotChunkManifest {
             h.update(&(sp.chunk_digests.len() as u32).to_le_bytes());
             for d in &sp.chunk_digests {
                 h.update(d);
+            }
+        }
+        if !self.hosted_vaults.is_empty() {
+            h.update(b"HW_HOSTED_VAULTS_V1");
+            h.update(&(self.hosted_vaults.len() as u32).to_le_bytes());
+            for hv in &self.hosted_vaults {
+                h.update(&(hv.app_id.len() as u32).to_le_bytes());
+                h.update(hv.app_id.as_bytes());
+                h.update(&hv.app_slot_id.to_le_bytes());
+                h.update(&hv.app_lsn.to_le_bytes());
+                h.update(&hv.app_hlc_ts.to_le_bytes());
+                match &hv.catalog_meta {
+                    Some(cm) => {
+                        h.update(&[1u8]);
+                        h.update(&(cm.len() as u64).to_le_bytes());
+                        h.update(cm);
+                    }
+                    None => {
+                        h.update(&[0u8]);
+                    }
+                }
             }
         }
         *h.finalize().as_bytes()
@@ -195,6 +229,7 @@ impl SnapshotView {
             snapshot_hlc_ts: self.hlc_ts,
             catalog_meta: self.catalog_meta.as_ref().map(|a| (**a).clone()),
             spaces,
+            hosted_vaults: Vec::new(),
             root_blake3: [0u8; 32],
         };
         manifest.root_blake3 = manifest.compute_root_blake3();
@@ -257,11 +292,19 @@ pub struct SnapshotStagingImporter {
     staging_dir: PathBuf,
     disk_cipher: Option<Arc<PageDiskCipher>>,
     received_chunks: HashSet<(u32, u32)>,
+    hosted_vault_spaces: BTreeMap<u16, BTreeMap<u32, Vec<u8>>>,
 }
 
 impl SnapshotStagingImporter {
     pub fn manifest(&self) -> &SnapshotChunkManifest {
         &self.manifest
+    }
+
+    pub fn take_hosted_vault_spaces(&mut self) -> (Vec<HostedVaultSnapshotMeta>, BTreeMap<u16, BTreeMap<u32, Vec<u8>>>) {
+        (
+            self.manifest.hosted_vaults.clone(),
+            std::mem::take(&mut self.hosted_vault_spaces),
+        )
     }
 
     pub fn write_verified_chunk(
@@ -305,6 +348,9 @@ impl SnapshotStagingImporter {
             )));
         }
 
+        let slot_id = (space_id >> VIRTUAL_SPACE_SLOT_SHIFT) as u16;
+        let local_space_id = space_id & VIRTUAL_SPACE_LOCAL_MASK;
+
         // Verify every 8 KiB Slotted-Page CRC32 header inside the chunk before writing to staging!
         let mut verified_pages = Vec::with_capacity(expected_pages);
         for i in 0..expected_pages {
@@ -312,9 +358,20 @@ impl SnapshotStagingImporter {
             let off = i * PAGE_SIZE;
             let mut arr = [0u8; PAGE_SIZE];
             arr.copy_from_slice(&raw_bytes[off..off + PAGE_SIZE]);
-            let addr = PageAddr::new(space_id, pid);
+            let addr = PageAddr::new(local_space_id, pid);
             let page = Page::from_bytes_verified(addr, arr)?;
             verified_pages.push((addr, page));
+        }
+
+        if slot_id > 0 {
+            let slot_spaces = self.hosted_vault_spaces.entry(slot_id).or_default();
+            let space_buf = slot_spaces
+                .entry(local_space_id)
+                .or_insert_with(|| vec![0u8; (sp.page_count as usize) * PAGE_SIZE]);
+            let byte_offset = (start_pid as usize) * PAGE_SIZE;
+            space_buf[byte_offset..byte_offset + expected_len].copy_from_slice(raw_bytes);
+            self.received_chunks.insert((space_id, chunk_idx));
+            return Ok(());
         }
 
         let path = space_file_path(&self.staging_dir, space_id);
@@ -878,6 +935,7 @@ impl StorageManager {
             staging_dir,
             disk_cipher: self.disk_cipher.read().clone(),
             received_chunks: HashSet::new(),
+            hosted_vault_spaces: BTreeMap::new(),
         })
     }
 
@@ -912,6 +970,9 @@ impl StorageManager {
         let mut loaded_pages = 0usize;
 
         for sp in &importer.manifest.spaces {
+            if (sp.space_id >> VIRTUAL_SPACE_SLOT_SHIFT) > 0 {
+                continue;
+            }
             let src = space_file_path(&importer.staging_dir, sp.space_id);
             let dst = space_file_path(&writer.spaces_dir, sp.space_id);
             if src.exists() {

@@ -46,6 +46,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::RunningNodeHandle;
+use crate::envelope::DynamicTlsCertResolver;
 use crate::security::{HttpSecurityState, verify_signed_admin_headers};
 
 fn current_unix_ms() -> u64 {
@@ -119,6 +120,7 @@ pub fn spawn_autoscale_daemon(
     bft: Arc<MysticetiNode>,
     sec_state: HttpSecurityState,
     opts: Option<AutoscaleClusterOptions>,
+    tls_resolver: Option<Arc<DynamicTlsCertResolver>>,
 ) -> JoinHandle<()> {
     let interval = opts
         .as_ref()
@@ -138,12 +140,16 @@ pub fn spawn_autoscale_daemon(
     {
         let bft_w = Arc::clone(&bft);
         let sec_w = sec_state.clone();
+        let tls_w = tls_resolver.clone();
         tokio::spawn(async move {
             let db = bft_w.db().clone();
             let my_id = bft_w.node_id();
             let is_rep = bft_w.is_elastic_replica();
             let mut lsn_rx = db.subscribe_applied_lsn();
             loop {
+                if let Some(ref res) = tls_w {
+                    crate::acme::sync_all_tls_bundles_for_node(&bft_w, res);
+                }
                 let q = bft_w.status().quorum_size.max(1);
                 let epoch = compute_ready_topology_epoch(&db, q);
                 let draining = bft_w.is_draining()
@@ -250,14 +256,22 @@ pub fn spawn_autoscale_daemon(
                         .is_some_and(|s| s.draining_replica_ids.contains(&my_id)));
             sec_state.set_topology_hints(cur_topo_epoch, load_pct, cur_draining);
 
-            // For Elastic Replicas, only report telemetry while we hold an active lease
+            // For Elastic Replicas, only report telemetry while we hold an active lease,
+            // after snapshot + hosted-app vault hydration has fully completed, and after
+            // synchronously hot-swapping all replicated BFT TLS bundles!
             if is_replica {
+                if bft.db().is_importing_snapshot() {
+                    continue;
+                }
                 let leased = bft
                     .db()
                     .autoscale_state()
                     .is_some_and(|s| s.active_replica_ids.contains(&my_id));
                 if !leased {
                     continue;
+                }
+                if let Some(ref res) = tls_resolver {
+                    crate::acme::sync_all_tls_bundles_for_node(&bft, res);
                 }
             }
 

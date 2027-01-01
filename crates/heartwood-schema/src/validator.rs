@@ -198,6 +198,13 @@ pub fn json_field_to_sql_param(ty: Option<&HwsType>, v: &serde_json::Value) -> S
                 return SqlParamValue::from(i);
             }
         }
+        Some(HwsType::Blob) => {
+            if let Ok(manifest) =
+                serde_json::from_value::<heartwood_btree::BlobManifestRef>(v.clone())
+            {
+                return SqlParamValue::from(manifest);
+            }
+        }
         _ => {}
     }
     SqlParamValue::from(heartwood_sql::json_to_sql_value(v))

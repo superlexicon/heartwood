@@ -151,4 +151,47 @@ Heartwood eliminates external `certbot` cron jobs, Caddy/Nginx reverse proxies, 
    - Use Route 53 Multi-Value `A`/`AAAA` records on `api.yourdomain.com` for cold initial bootstrap.
    - Every response piggybacks `x-hw-topology-epoch`, `x-hw-node-load-pct`, and `x-hw-node-draining`. `heartwood-client-core` automatically syncs `/auth/v1/cluster/endpoints` when `x-hw-topology-epoch` advances (verifying `4-of-5` `AutoscaleLeaseCert`s offline) and uses **Power-of-Two-Choices (P2C)** across server `load_pct` + client EWMA-RTT (`"cluster_lb_stats"`) to steer reads, `/blobs`, and `SSE` streams toward low-load Elastic Replicas with `0 ms` RTO failover.
 
+---
+
+## 8. Multi-App Virtual Hosting, Three-Tier Cryptographic Governance & Same-Origin `BLAKE3` Static Web/WASM Hosting
+
+A single 5-node Heartwood cluster can natively host **multiple independent `.hws` products, API servers, isolated B+Tree vaults, custom SSL domains, and static web/WASM frontends** on port `443`—eliminating NGINX/Traefik/Envoy reverse proxies, S3/CloudFront frontend buckets, and duplicate 5-VM clusters per application:
+
+1. **Zero-Interrelation Per-App Vaults (`data/apps/<app_id>/`) & Surgical Per-App Rollback:**
+   - Every hosted application owns an isolated `HeartwoodDatabase` (`app_lsn`, `Catalog`, WORM `<table>_history`, `SPACE_ROLLBACK_AUDIT`, `SPACE_DECRYPTION_AUDIT`) encrypted under a domain-separated per-app sub-DEK (`HW_APP_VAULT_SUB_DEK_V1` derived from each validator's `mlock` DEK).
+   - Cross-app database coupling is prohibited by design (`1 app_id = 1 self-contained product`). Rolling back `fintech_pay` to `target_lsn` rewinds **only** `fintech_pay` (`0 ms` impact on sibling apps, bounded by `online_rollback_max_events = 50,000`), and `RetireAndZeroWipe` cryptographically zero-overwrites `data/apps/<app_id>/` across all `5 + K` nodes for instant GDPR erasure.
+   - Awakened Elastic Edge-Replicas automatically hydrate all hosted app vaults via `(f + 1)`-verified virtual-space (`(app_slot_id << 20) | local_space_id`) BFT snapshot chunks.
+2. **In-Process `:443` `SNI` + `Host` Virtual-Host Router (Zero Generic Proxy Loop):**
+   - **Smart Multi-Slot SNI ACME SSL:** Subdomains covered by the platform wildcard (`pay.apps.yourdomain.com` under `*.apps.yourdomain.com`) reuse the `_platform` wildcard certificate with **`0` extra ACME orders** (respecting Let's Encrypt rate limits). Custom external domains (`clinic.partner.org`) automatically receive dedicated `slot = "app:<app_id>"` WebPKI certificates via port-`443` `TLS-ALPN-01` or Route 53 `DNS-01`.
+   - **Domain-Fronting & Cross-App Replay Immunity:** Connections where `Host` (`:authority`) falls outside the TLS connection's negotiated `SNI` certificate SANs fail closed with RFC 9110 **`421 Misdirected Request`**, and `SessionTicketPayload.app_scope` blocks cross-app PFS session-ticket replay (`401`).
+3. **Three-Tier Cryptographic Governance (`Platform` vs. `Per-App Superadmin` vs. `Per-App Sub-Admin`):**
+   - **Tier 1 — Platform Superadmins (`M_plat`-of-`N_plat`):** Provision and manage hosted apps (`GET /platform/v1/apps`, `POST /platform/v1/apps/deploy` with `DeployHostedAppCert`, `POST /platform/v1/apps/lifecycle` for `Suspend`, `Resume`, `UpdateQuotaAndDomains`, `RetireAndZeroWipe`, and `RecoverAppSuperadmins`—which fails closed with `403` when `sovereign_governance: true`), validator DEK rotation, and global CIDR defenses. Hold **zero** `@e2ee` decryption keys for any hosted app.
+   - **Tier 2 — Per-App Superadmins (`M_app`-of-`N_app`, independent per app with `"app:<app_id>:"` nonce domain separation):** Authorize surgical per-app `RollbackCert`s, live zero-downtime `.hws` schema upgrades (`POST /admin/v1/app/schema/upgrade`), atomic static web/WASM bundle releases (`POST /admin/v1/app/static/publish`), and per-app role/admin PKI; blocked (`403`) from Tier-1 host/cluster primitives.
+   - **Tier 3 — Per-App Operational Sub-Admins (`1`-of-Authorized):** Operate app-scoped `.hws` admin endpoints, `GET /admin/v1/app/status`, `/blobs` asset uploads, and circuit-breaker-guarded `@e2ee` decryption grants within their single app.
+4. **Same-Origin `BLAKE3`-Verified Static Web / Flutter WASM Hosting:**
+   - Upload frontend assets (`/index.html`, `.js`, `.wasm`) to `BlobVault` and atomically publish a `StaticWebBundleManifest` (`POST /admin/v1/app/static/publish`).
+   - Every `5 + K` node serves `GET`/`HEAD` static assets from the exact same `https://app.yourdomain.com` origin (zero CORS preflights!) with end-to-end `BLAKE3` verification (`x-hw-asset-blake3`), `ETag` / `304 Not Modified`, `Cache-Control: immutable`, strict `Content-Security-Policy`, and SPA fallback routing—while `/api/*`, `/auth/*`, `/admin/*`, `/realtime/*`, and `/blobs/*` remain 100% locked behind `AllOrNothing` `X25519` PFS encryption (`403` on plaintext probes).
+
+---
+
+## 9. Dedicated Side-App Machine Identity (`service_role` & `ServicePrincipal`), `/sideapp/v1` Lockdown & `HeartwoodServiceClient` SDK
+
+External backend workers, BI/analytics pipelines, DMZ webhook receivers, and bank settlement daemons **never** connect via raw TCP/JDBC database sockets (`5432`/`3306` do not exist on validators) and **never** share credentials with human admins (`x-hw-admin-id`) or end-user principals (`x-hw-principal-id`):
+
+1. **Total Lockdown of Legacy Symmetric-`HMAC` `/sideapp/v1` & Bearer Tokens (`AllOrNothing` & Virtual-Hosted Apps):**
+   - Whenever `SecurityProfile::AllOrNothing` is active—and unconditionally on all virtual-hosted applications—all `/sideapp/v1/*` routes and `Authorization: Bearer <hmac_token>` `/blobs` calls fail closed with **`403 Forbidden`**. Even if `f = 1` validator is root-compromised and its `platform_secret` is extracted from RAM, forged symmetric `HMAC` capability tokens cannot read or mutate a single row or blob.
+2. **Dedicated Machine Identity Tier (`SPACE_SERVICE_ROLES` & `SPACE_SERVICE_ACCOUNTS`) With 3 Blast-Radius Modes:**
+   - Side apps authenticate exclusively over `:443` `X25519` PFS using `x-hw-service-id` (`Ed25519` signature domain `HW_HWS_PFS_SERVICE_REQ_V1\0` bound to `x-hw-pfs-session`), can **never** hold `"superadmin"`, and are structurally blocked (`403`) from all human `/admin/v1/*`, `/platform/v1/*`, `/cluster/status`, and `/metrics` endpoints.
+   - Each `.hws` `service_role` (and per-service `UpsertServiceAccountCert` `mode_override`) enforces one of three consensus-verified `ServiceAccessMode` envelopes:
+     - **`query_only` (`BI / Reporting / Read Pipelines`):** Permitted `POST /service/v1/sql/query` (recursive AST firewall allowing only a single `Statement::Select` across allowlisted `query_tables`, including every `JOIN` and nested `ScalarSubquery`, blocking `_`-prefixed internal tables, and scrubbing `@redacted` columns to `"[REDACTED]"`) plus `/service/v1/changes/*` changefeeds and `/blobs` reads; hard-blocked (`403`) from all `.hws` mutations and `/blobs` uploads.
+     - **`mutate_only` (`DMZ Webhook Receivers`):** Permitted **only** its allowlisted `.hws` `auth: service(...)` mutation endpoints (and `/blobs` uploads if granted `"blobs:write"`); hard-blocked (`403`) from `POST /service/v1/sql/query`, changefeeds, and `@e2ee` decryption grants so a compromised DMZ container cannot dump tables.
+     - **`query_and_mutate` (`Settlement & Reconciliation Workers`):** Permitted both allowlisted `query_tables`/`stream_tables` and allowlisted `.hws` `auth: service(...)` mutation permissions.
+   - **Opt-In Audited `@e2ee` Decryption (`max_decrypt_grants_per_min: 0` Default):** Machine services hold zero decryption rights by default; only services explicitly provisioned with `max_decrypt_grants_per_min > 0` and named in `@e2ee(decrypt_by: [<service_role>])` can request consensus-audited grants via `POST /service/v1/e2ee/decrypt-grant` (guarded by automatic circuit-breaker freeze).
+3. **`M`-of-`N` Onboarding, Live Freeze & Revocation (`1` BFT Wave):**
+   - **Provision Roles & Services (`M`-of-`N` Superadmins):** `POST /admin/v1/rbac/service-roles/upsert` (`UpsertServiceRoleCert`), `POST /admin/v1/rbac/services/upsert` (`UpsertServiceAccountCert` with `HW_SERVICE_ACCOUNT_POP_V1\0` key-possession proof), `GET /admin/v1/rbac/service-roles`, and `GET /admin/v1/rbac/services`.
+   - **Instant Containment & Key Rotation:** `1`-of-Superadmin `POST /admin/v1/accounts/freeze` (`principal_id: "<service_id>"`) or `M`-of-`N` `POST /admin/v1/rbac/services/revoke` (`RevokeServiceAccountCert`) immediately terminates live `/service/v1/changes/sse` streams and blocks all queries, mutations, and blob access cluster-wide.
+4. **Pure-Rust `HeartwoodServiceClient` SDK (`crates/heartwood-sdk`):**
+   - Connects directly to port `443` (or virtual-hosted `https://pay.apps.yourdomain.com:443`), auto-discovers awakened Elastic Edge-Replicas via `x-hw-topology-epoch` (`4-of-5` `AutoscaleLeaseCert` offline verification), steers `POST /service/v1/sql/query` analytical reads onto low-load Elastic Replicas via **Power-of-Two-Choices (P2C)** while threading `x-hw-min-lsn` causal consistency, invokes typed `.hws` `auth: service(...)` mutations, streams durable `_stream_acks`-checkpointed PFS-encrypted `SSE` changefeeds, uploads/downloads `Ed25519`-authenticated `/blobs`, and executes local zeroizing `@e2ee` column decryption.
+
+
 

@@ -54,7 +54,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
-use crate::envelope::DynamicTlsCertResolver;
+use crate::envelope::{DynamicTlsCertResolver, hostname_matches_cert_domains};
 use crate::security::verify_signed_admin_headers;
 
 pub const LETS_ENCRYPT_PROD_DIRECTORY: &str = "https://acme-v02.api.letsencrypt.org/directory";
@@ -252,6 +252,31 @@ pub fn seal_cluster_tls_bundle(
     issued_at_ms: u64,
     not_after_ms: u64,
 ) -> anyhow::Result<PersistedClusterTlsBundle> {
+    seal_tls_bundle_for_slot(
+        heartwood_storage::DEFAULT_PLATFORM_TLS_SLOT,
+        bundle_epoch,
+        domains,
+        cert_chain_pem,
+        key_pem,
+        recipients,
+        issued_by_node_id,
+        issued_at_ms,
+        not_after_ms,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn seal_tls_bundle_for_slot(
+    cert_slot_id: &str,
+    bundle_epoch: u64,
+    domains: Vec<String>,
+    cert_chain_pem: String,
+    key_pem: &str,
+    recipients: &[(u64, [u8; 32])],
+    issued_by_node_id: u64,
+    issued_at_ms: u64,
+    not_after_ms: u64,
+) -> anyhow::Result<PersistedClusterTlsBundle> {
     let rng = SystemRandom::new();
     let mut cert_dek = [0u8; 32];
     rng.fill(&mut cert_dek)
@@ -304,6 +329,11 @@ pub fn seal_cluster_tls_bundle(
     let renew_after_ms = issued_at_ms.saturating_add((lifetime * 2) / 3);
 
     Ok(PersistedClusterTlsBundle {
+        cert_slot_id: if cert_slot_id.is_empty() {
+            heartwood_storage::DEFAULT_PLATFORM_TLS_SLOT.to_string()
+        } else {
+            cert_slot_id.to_string()
+        },
         bundle_epoch,
         domains,
         cert_chain_pem,
@@ -367,7 +397,8 @@ pub fn unseal_and_apply_tls_bundle_for_node(
         .map_err(|_| anyhow::anyhow!("Failed decrypting cluster TLS private key PEM"))?;
 
     let apply_res = match std::str::from_utf8(&plain_key_bytes) {
-        Ok(key_pem_str) => resolver.hot_swap_pem(
+        Ok(key_pem_str) => resolver.hot_swap_slot_pem(
+            &bundle.cert_slot_id,
             bundle.bundle_epoch,
             bundle.domains.clone(),
             &bundle.cert_chain_pem,
@@ -379,6 +410,45 @@ pub fn unseal_and_apply_tls_bundle_for_node(
     apply_res
 }
 
+pub fn sync_all_tls_bundles_for_node(
+    bft: &MysticetiNode,
+    resolver: &DynamicTlsCertResolver,
+) {
+    let my_id = bft.node_id();
+    let bundles = bft.db().list_all_tls_bundles();
+    let mut active_slots = BTreeSet::new();
+    for bundle in bundles {
+        let slot_id = if bundle.cert_slot_id.is_empty() {
+            heartwood_storage::DEFAULT_PLATFORM_TLS_SLOT.to_string()
+        } else {
+            bundle.cert_slot_id.clone()
+        };
+        active_slots.insert(slot_id.clone());
+        if bundle.bundle_epoch > resolver.slot_bundle_epoch(&slot_id) {
+            if let Err(e) = unseal_and_apply_tls_bundle_for_node(
+                &bundle,
+                my_id,
+                bft.node_x25519_secret_bytes(),
+                resolver,
+            ) {
+                tracing::warn!(
+                    node_id = my_id,
+                    slot = %slot_id,
+                    epoch = bundle.bundle_epoch,
+                    "TLS bundle hot-swap skipped: {e}"
+                );
+            }
+        }
+    }
+    for loaded_slot in resolver.active_slot_ids() {
+        if loaded_slot != heartwood_storage::DEFAULT_PLATFORM_TLS_SLOT
+            && !active_slots.contains(&loaded_slot)
+        {
+            resolver.remove_slot(&loaded_slot);
+        }
+    }
+}
+
 // =============================================================================
 // Zero-Delay BFT TLS Bundle Watcher (Runs on Every Core Validator & Elastic Replica)
 // =============================================================================
@@ -388,42 +458,17 @@ pub fn spawn_tls_bundle_watcher(
     resolver: Arc<DynamicTlsCertResolver>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let my_id = bft.node_id();
         let db = bft.db().clone();
         let mut lsn_rx = db.subscribe_applied_lsn();
 
-        // Apply immediately on boot if a persisted/streamed BFT TLS bundle already exists!
-        if let Some(bundle) = db.latest_cluster_tls_bundle() {
-            if bundle.bundle_epoch > resolver.active_bundle_epoch() {
-                let _ = unseal_and_apply_tls_bundle_for_node(
-                    &bundle,
-                    my_id,
-                    bft.node_x25519_secret_bytes(),
-                    &resolver,
-                );
-            }
-        }
+        // Apply immediately on boot if persisted/streamed BFT TLS bundles already exist!
+        sync_all_tls_bundles_for_node(&bft, &resolver);
 
         loop {
             if lsn_rx.changed().await.is_err() {
                 break;
             }
-            if let Some(bundle) = db.latest_cluster_tls_bundle() {
-                if bundle.bundle_epoch > resolver.active_bundle_epoch() {
-                    if let Err(e) = unseal_and_apply_tls_bundle_for_node(
-                        &bundle,
-                        my_id,
-                        bft.node_x25519_secret_bytes(),
-                        &resolver,
-                    ) {
-                        tracing::warn!(
-                            node_id = my_id,
-                            epoch = bundle.bundle_epoch,
-                            "TLS bundle hot-swap skipped: {e}"
-                        );
-                    }
-                }
-            }
+            sync_all_tls_bundles_for_node(&bft, &resolver);
         }
     })
 }
@@ -959,8 +1004,25 @@ pub async fn run_single_acme_issuance_cycle(
     opts: &AcmeClusterOptions,
     extra_standby_recipients: &[(u64, [u8; 32])],
 ) -> anyhow::Result<u64> {
-    if opts.domains.is_empty() {
-        anyhow::bail!("AcmeClusterOptions.domains must not be empty");
+    run_single_acme_issuance_cycle_for_slot(
+        bft,
+        opts,
+        heartwood_storage::DEFAULT_PLATFORM_TLS_SLOT,
+        &opts.domains,
+        extra_standby_recipients,
+    )
+    .await
+}
+
+pub async fn run_single_acme_issuance_cycle_for_slot(
+    bft: &Arc<MysticetiNode>,
+    opts: &AcmeClusterOptions,
+    cert_slot_id: &str,
+    target_domains: &[String],
+    extra_standby_recipients: &[(u64, [u8; 32])],
+) -> anyhow::Result<u64> {
+    if target_domains.is_empty() {
+        anyhow::bail!("ACME target_domains must not be empty");
     }
     let mut http_builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(6))
@@ -974,8 +1036,7 @@ pub async fn run_single_acme_issuance_cycle(
     let acme =
         AcmeAccountClient::connect(http, &opts.directory_url, &opts.contact_emails).await?;
 
-    let identifiers: Vec<serde_json::Value> = opts
-        .domains
+    let identifiers: Vec<serde_json::Value> = target_domains
         .iter()
         .map(|d| serde_json::json!({ "type": "dns", "value": d }))
         .collect();
@@ -990,7 +1051,7 @@ pub async fn run_single_acme_issuance_cycle(
     let mut order: AcmeOrderResponse = serde_json::from_slice(&order_bytes)?;
 
     let my_id = bft.node_id();
-    let order_has_wildcard = opts.domains.iter().any(|d| d.trim().starts_with("*."));
+    let order_has_wildcard = target_domains.iter().any(|d| d.trim().starts_with("*."));
     let mut published_challenge_ids: Vec<String> = Vec::new();
 
     for authz_url in &order.authorizations {
@@ -1128,7 +1189,7 @@ pub async fn run_single_acme_issuance_cycle(
 
     // Generate isolated P-256 TLS private key + PKCS#10 CSR and finalize order!
     let cert_kp = rcgen::KeyPair::generate()?;
-    let csr_params = rcgen::CertificateParams::new(opts.domains.clone())?;
+    let csr_params = rcgen::CertificateParams::new(target_domains.to_vec())?;
     let csr = csr_params.serialize_request(&cert_kp)?;
     let finalize_body = serde_json::json!({
         "csr": base64url_encode(csr.der().as_ref()),
@@ -1184,16 +1245,17 @@ pub async fn run_single_acme_issuance_cycle(
 
     let next_epoch = bft
         .db()
-        .latest_cluster_tls_bundle()
+        .latest_tls_bundle_for_slot(cert_slot_id)
         .map(|b| b.bundle_epoch + 1)
         .unwrap_or(1);
     let issued_at_ms = current_unix_ms();
     let validity_ms = opts.cert_validity_hint_ms.max(60_000);
     let not_after_ms = issued_at_ms.saturating_add(validity_ms);
 
-    let bundle_res = seal_cluster_tls_bundle(
+    let bundle_res = seal_tls_bundle_for_slot(
+        cert_slot_id,
         next_epoch,
-        opts.domains.clone(),
+        target_domains.to_vec(),
         cert_chain_pem,
         &raw_key_pem,
         &recipients,
@@ -1208,14 +1270,18 @@ pub async fn run_single_acme_issuance_cycle(
 
     let bundle_proof = canonical_cluster_tls_bundle_proof_bytes(&bundle);
     let bundle_sig = bft.sign_node_proof(&bundle_proof);
-    bft.submit_write(StateMachineCmd {
-        idempotency_key: format!("acme:bundle:epoch:{next_epoch}:{my_id}"),
-        payload: CmdPayload::UpsertClusterTlsBundle {
-            bundle,
-            validator_sig: bundle_sig,
-        },
-    })
-    .await?;
+    let outcome = bft
+        .submit_write(StateMachineCmd {
+            idempotency_key: format!("acme:bundle:{cert_slot_id}:epoch:{next_epoch}:{my_id}"),
+            payload: CmdPayload::UpsertClusterTlsBundle {
+                bundle,
+                validator_sig: bundle_sig,
+            },
+        })
+        .await?;
+    if let heartwood_storage::CmdOutcome::Rejected { code, message } = outcome {
+        anyhow::bail!("UpsertClusterTlsBundle rejected for slot '{cert_slot_id}' ({code:?}): {message}");
+    }
 
     Ok(next_epoch)
 }
@@ -1386,22 +1452,6 @@ pub fn spawn_acme_daemon(
 
             let now_ms = current_unix_ms();
 
-            // Check if cluster TLS certificate issuance or `2/3`-lifetime renewal is due!
-            let current_bundle = bft.db().latest_cluster_tls_bundle();
-            let due_since_ms = match &current_bundle {
-                None => Some(
-                    quorum_ready_instant
-                        .map(|t| t.elapsed().as_millis() as u64)
-                        .unwrap_or(0),
-                ),
-                Some(_) if forced => Some(u64::MAX / 2),
-                Some(b) if now_ms >= b.renew_after_ms => Some(now_ms - b.renew_after_ms),
-                _ => None,
-            };
-            let Some(overdue_ms) = due_since_ms else {
-                continue;
-            };
-
             // Determine our staggered proposer rank (`0` = primary proposer, `1..` = automatic failover!)
             let st = bft.status();
             let my_id = st.node_id;
@@ -1423,14 +1473,75 @@ pub fn spawn_acme_daemon(
             };
             let required_wait_ms =
                 (my_rank as u64).saturating_mul(opts.proposer_failover_step_ms);
-            if !forced && overdue_ms < required_wait_ms {
-                continue;
+
+            // Build desired certificate slots:
+            // 1. Primary cluster certificate (`"_platform"`) when `opts.domains` is non-empty
+            // 2. Any active hosted app whose custom domains are NOT already covered by `opts.domains`
+            //    (subdomains covered by a platform wildcard reuse `"_platform"` with 0 extra ACME orders!)
+            let mut desired_slots: Vec<(String, Vec<String>)> = Vec::new();
+            if !opts.domains.is_empty() {
+                desired_slots.push((
+                    heartwood_storage::DEFAULT_PLATFORM_TLS_SLOT.to_string(),
+                    opts.domains.clone(),
+                ));
+            }
+            for app in bft.db().list_hosted_apps() {
+                if app.suspended || app.domains.is_empty() {
+                    continue;
+                }
+                let all_covered_by_platform = !opts.domains.is_empty()
+                    && app
+                        .domains
+                        .iter()
+                        .all(|d| hostname_matches_cert_domains(d, &opts.domains));
+                if !all_covered_by_platform {
+                    desired_slots.push((format!("app:{}", app.app_id), app.domains.clone()));
+                }
             }
 
-            if let Err(e) =
-                run_single_acme_issuance_cycle(&bft, &opts, &extra_standby_recipients).await
-            {
-                tracing::warn!(node_id = my_id, "ACME TLS issuance/renewal cycle failed: {e}");
+            for (slot_id, slot_domains) in desired_slots {
+                let current_bundle = bft.db().latest_tls_bundle_for_slot(&slot_id);
+                let domains_covered = current_bundle.as_ref().is_some_and(|b| {
+                    slot_domains
+                        .iter()
+                        .all(|d| hostname_matches_cert_domains(d, &b.domains))
+                });
+                let due_since_ms = match &current_bundle {
+                    None => Some(
+                        quorum_ready_instant
+                            .map(|t| t.elapsed().as_millis() as u64)
+                            .unwrap_or(0),
+                    ),
+                    Some(_) if !domains_covered => Some(
+                        quorum_ready_instant
+                            .map(|t| t.elapsed().as_millis() as u64)
+                            .unwrap_or(0),
+                    ),
+                    Some(_) if forced => Some(u64::MAX / 2),
+                    Some(b) if now_ms >= b.renew_after_ms => Some(now_ms - b.renew_after_ms),
+                    _ => None,
+                };
+                let Some(overdue_ms) = due_since_ms else {
+                    continue;
+                };
+                if !forced && overdue_ms < required_wait_ms {
+                    continue;
+                };
+                if let Err(e) = run_single_acme_issuance_cycle_for_slot(
+                    &bft,
+                    &opts,
+                    &slot_id,
+                    &slot_domains,
+                    &extra_standby_recipients,
+                )
+                .await
+                {
+                    tracing::warn!(
+                        node_id = my_id,
+                        slot = %slot_id,
+                        "ACME TLS issuance/renewal cycle failed: {e}"
+                    );
+                }
             }
         }
     })

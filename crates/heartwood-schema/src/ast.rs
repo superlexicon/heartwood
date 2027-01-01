@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+pub use heartwood_sql::ServiceAccessMode;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -59,12 +60,28 @@ pub struct HwsRole {
     pub permissions: Vec<String>,
 }
 
+/// Non-human machine Side-App role (`service_role <name> { mode: ..., ... }`) strictly separated
+/// from human end-user `principal`s and human operational `role`s / `superadmin`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HwsServiceRole {
+    pub name: String,
+    pub mode: ServiceAccessMode,
+    #[serde(default)]
+    pub query_tables: Vec<String>,
+    #[serde(default)]
+    pub stream_tables: Vec<String>,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HwsSchema {
     pub name: String,
     pub version: u32,
     #[serde(default)]
     pub roles: Vec<HwsRole>,
+    #[serde(default)]
+    pub service_roles: Vec<HwsServiceRole>,
     pub principals: Vec<HwsTable>,
     pub entities: Vec<HwsTable>,
     pub projections: Vec<HwsProjection>,
@@ -261,6 +278,12 @@ pub enum HwsAuth {
         #[serde(default)]
         required_permissions: Vec<String>,
     },
+    Service {
+        #[serde(default)]
+        any_roles: Vec<String>,
+        #[serde(default)]
+        required_permissions: Vec<String>,
+    },
 }
 
 impl HwsAuth {
@@ -269,11 +292,16 @@ impl HwsAuth {
             Self::Public => "public",
             Self::Principal => "principal",
             Self::Admin { .. } => "admin",
+            Self::Service { .. } => "service",
         }
     }
 
     pub fn is_admin(&self) -> bool {
         matches!(self, Self::Admin { .. })
+    }
+
+    pub fn is_service(&self) -> bool {
+        matches!(self, Self::Service { .. })
     }
 }
 
@@ -364,6 +392,7 @@ pub struct HwsCompiledSchema {
     pub ddl_sql: String,
     pub primary_principal: Option<HwsTable>,
     pub role_by_name: BTreeMap<String, HwsRole>,
+    pub service_role_by_name: BTreeMap<String, HwsServiceRole>,
     pub entity_by_name: BTreeMap<String, HwsTable>,
     pub entity_by_sql_name: BTreeMap<String, HwsTable>,
     pub projection_by_name: BTreeMap<String, HwsProjection>,

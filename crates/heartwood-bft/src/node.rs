@@ -2229,6 +2229,12 @@ impl MysticetiNode {
         space_id: u32,
         chunk_idx: u32,
     ) -> Result<Option<Vec<u8>>, ConsensusError> {
+        if (space_id >> heartwood_storage::VIRTUAL_SPACE_SLOT_SHIFT) > 0 {
+            return self
+                .db
+                .read_hosted_app_snapshot_chunk(snapshot_lsn, space_id, chunk_idx)
+                .map_err(ConsensusError::from);
+        }
         let snap_opt = self
             .exported_snapshots
             .lock()
