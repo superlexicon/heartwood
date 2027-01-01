@@ -1,0 +1,75 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/heartwood-wal",
+    "crates/heartwood-btree",
+    "crates/heartwood-sql",
+    "crates/heartwood-schema",
+    "crates/heartwood-storage",
+    "crates/heartwood-blobs",
+    "crates/heartwood-bft",
+    "crates/heartwood-mesh",
+    "crates/heartwood-gateway",
+    "crates/heartwood",
+    "crates/heartwood-sdk",
+    "crates/heartwood-client-core",
+    "apps/reference-core-api",
+    "apps/reference-side-app",
+    "apps/reference-hws-showcase",
+    "deploy/hwood-cli",
+    "deploy/bench-runner",
+]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2024"
+
+[workspace.dependencies]
+anyhow = "1.0"
+thiserror = "2.0"
+bytes = "1.9"
+parking_lot = "0.12"
+dashmap = "6.1"
+crc32fast = "1.4"
+blake3 = "1.5"
+chacha20poly1305 = "0.10"
+ring = "0.17"
+hmac = "0.12"
+sha2 = "0.10"
+argon2 = "0.5"
+hex = "0.4"
+uuid = { version = "1.11", features = ["v4", "v7", "serde"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+bincode = { version = "1.3" }
+tokio = { version = "1.42", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync", "net"] }
+futures-util = "0.3"
+axum = { version = "0.8", features = ["macros"] }
+tonic = { version = "0.12", features = ["tls"] }
+prost = "0.13"
+tonic-build = "0.12"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2.2"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+rcgen = "0.13"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+libc = "0.2"
+rand = "0.8"
+tempfile = "3.14"
+
+# Heartwood internal crates
+heartwood-wal = { path = "crates/heartwood-wal" }
+heartwood-btree = { path = "crates/heartwood-btree" }
+heartwood-sql = { path = "crates/heartwood-sql" }
+heartwood-schema = { path = "crates/heartwood-schema" }
+heartwood-storage = { path = "crates/heartwood-storage" }
+heartwood-blobs = { path = "crates/heartwood-blobs" }
+heartwood-bft = { path = "crates/heartwood-bft" }
+heartwood-mesh = { path = "crates/heartwood-mesh" }
+heartwood-gateway = { path = "crates/heartwood-gateway" }
+heartwood = { path = "crates/heartwood" }
+heartwood-sdk = { path = "crates/heartwood-sdk" }

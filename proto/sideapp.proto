@@ -1,0 +1,83 @@
+syntax = "proto3";
+
+package heartwood.sideapp.v3;
+
+service SideAppGatewayService {
+  rpc SqlQuery (SqlQueryRequest) returns (SqlQueryResponse);
+  rpc SqlMutate (SqlMutateRequest) returns (SqlMutateResponse);
+  rpc DocInsert (DocInsertRequest) returns (DocMutateResponse);
+  rpc DocGet (DocGetRequest) returns (DocGetResponse);
+  rpc WatchChanges (WatchChangesRequest) returns (stream ChangeEventMsg);
+}
+
+message SqlQueryRequest {
+  string sql = 1;
+  string params_json = 2;
+  uint64 min_lsn = 3;
+  bool linearizable = 4;
+}
+
+message SqlQueryResponse {
+  uint64 applied_lsn = 1;
+  repeated string columns = 2;
+  string rows_json = 3;
+}
+
+message SqlMutateRequest {
+  string idempotency_key = 1;
+  string sql = 2;
+  string params_json = 3;
+  uint64 base_read_lsn = 4;
+  bool guaranteed_inclusion_only = 5;
+}
+
+message SqlMutateResponse {
+  uint64 commit_lsn = 1;
+  uint64 rows_affected = 2;
+  repeated string returning_columns = 3;
+  string returning_rows_json = 4;
+}
+
+message DocInsertRequest {
+  string idempotency_key = 1;
+  string collection = 2;
+  string doc_id = 3;
+  string document_json = 4;
+}
+
+message DocMutateResponse {
+  uint64 commit_lsn = 1;
+  string doc_id = 2;
+}
+
+message DocGetRequest {
+  string collection = 1;
+  string doc_id = 2;
+  uint64 min_lsn = 3;
+}
+
+message DocGetResponse {
+  bool found = 1;
+  string document_json = 2;
+  uint64 applied_lsn = 3;
+}
+
+message WatchChangesRequest {
+  string target = 1;
+  uint64 since_lsn = 2;
+  string filter_sql = 3;
+}
+
+message ChangeEventMsg {
+  uint64 lsn = 1;
+  uint32 seq = 2;
+  uint64 hlc_ts = 3;
+  string source_kind = 4;
+  string target_name = 5;
+  string op = 6;
+  string pk = 7;
+  string old_val_json = 8;
+  string new_val_json = 9;
+  string changed_fields_json = 10;
+  string context_json = 11;
+}

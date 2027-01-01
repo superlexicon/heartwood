@@ -1,0 +1,139 @@
+syntax = "proto3";
+
+package heartwood.mesh.v3;
+
+service ClusterMeshService {
+  // Mysticeti-BFT All-Peer Signed Causal DAG Gossip & Catch-Up RPCs
+  rpc BroadcastVertex (BroadcastVertexRequest) returns (BroadcastVertexResponse);
+  rpc FetchVertices (FetchVerticesRequest) returns (FetchVerticesResponse);
+  rpc FetchVerticesFromRound (FetchVerticesFromRoundRequest) returns (FetchVerticesResponse);
+  rpc ReadHeadLsn (ReadHeadLsnRequest) returns (ReadHeadLsnResponse);
+
+  // Dynamic x-Node Cluster Membership & Chunked BFT Snapshot Fast-Forward
+  rpc JoinCluster (JoinClusterRequest) returns (JoinClusterResponse);
+  rpc ClusterStatus (ClusterStatusRequest) returns (ClusterStatusResponse);
+  rpc FetchSnapshotDescriptor (FetchSnapshotDescriptorRequest) returns (FetchSnapshotDescriptorResponse);
+  rpc FetchSnapshotChunk (FetchSnapshotChunkRequest) returns (FetchSnapshotChunkResponse);
+
+  // Native Streaming BLOB & 7-Year WORM Encrypted Quorum Chunk Replication
+  rpc PutChunk (PutChunkRequest) returns (PutChunkResponse);
+  rpc GetChunk (GetChunkRequest) returns (GetChunkResponse);
+  rpc HasChunk (HasChunkRequest) returns (HasChunkResponse);
+}
+
+message PeerNodeMsg {
+  uint64 node_id = 1;
+  string mesh_addr = 2;
+  string http_addr = 3;
+  bytes ed25519_pubkey = 4;
+  string failure_domain = 5;
+}
+
+message VertexIdMsg {
+  uint64 round = 1;
+  uint64 author = 2;
+  bytes digest = 3;
+}
+
+message BroadcastVertexRequest {
+  bytes vertex_json = 1;
+}
+
+message BroadcastVertexResponse {
+  bool accepted = 1;
+  repeated VertexIdMsg missing_parents = 2;
+  uint64 peer_max_round = 3;
+  uint64 peer_committed_lsn = 4;
+  string error_msg = 5;
+}
+
+message FetchVerticesRequest {
+  repeated VertexIdMsg ids = 1;
+}
+
+message FetchVerticesFromRoundRequest {
+  uint64 from_round = 1;
+  uint32 max_count = 2;
+}
+
+message FetchVerticesResponse {
+  repeated bytes vertices_json = 1;
+}
+
+message ReadHeadLsnRequest {
+  uint64 requester_id = 1;
+}
+
+message ReadHeadLsnResponse {
+  uint64 node_id = 1;
+  uint64 max_round = 2;
+  uint64 committed_wave_lsn = 3;
+  uint64 applied_lsn = 4;
+  uint64 pruned_through_round = 5;
+}
+
+message FetchSnapshotDescriptorRequest {
+  bool has_preferred_lsn = 1;
+  uint64 preferred_lsn = 2;
+}
+
+message FetchSnapshotDescriptorResponse {
+  bool found = 1;
+  bytes descriptor_json = 2;
+}
+
+message FetchSnapshotChunkRequest {
+  uint64 snapshot_lsn = 1;
+  uint32 space_id = 2;
+  uint32 chunk_idx = 3;
+}
+
+message FetchSnapshotChunkResponse {
+  bool found = 1;
+  bytes chunk_bytes = 2;
+}
+
+message JoinClusterRequest {
+  PeerNodeMsg peer = 1;
+  bytes admin_sig = 2;
+}
+
+message JoinClusterResponse {
+  bool accepted = 1;
+  repeated PeerNodeMsg members = 2;
+  uint64 committed_wave_lsn = 3;
+  bytes snapshot_bytes = 4;
+}
+
+message ClusterStatusRequest {}
+
+message ClusterStatusResponse {
+  bytes status_json = 1;
+}
+
+message PutChunkRequest {
+  string blake3_hex = 1;
+  bytes encrypted_data = 2;
+}
+
+message PutChunkResponse {
+  bool stored = 1;
+  string verified_blake3_hex = 2;
+}
+
+message GetChunkRequest {
+  string blake3_hex = 1;
+}
+
+message GetChunkResponse {
+  bool found = 1;
+  bytes encrypted_data = 2;
+}
+
+message HasChunkRequest {
+  string blake3_hex = 1;
+}
+
+message HasChunkResponse {
+  bool exists = 1;
+}

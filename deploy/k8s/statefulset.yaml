@@ -1,0 +1,117 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: core-api-mesh
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: core-api
+  ports:
+    - name: http
+      port: 8080
+    - name: mesh
+      port: 9100
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: core-api-lb
+spec:
+  type: ClusterIP
+  selector:
+    app: core-api
+  ports:
+    - name: http-and-s3
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: core-api-pdb
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: core-api
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: core-api
+spec:
+  serviceName: core-api-mesh
+  replicas: 3 # Scale to x nodes via `kubectl scale statefulset core-api --replicas=5` (Zero Downtime!)
+  podManagementPolicy: Parallel
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app: core-api
+  template:
+    metadata:
+      labels:
+        app: core-api
+    spec:
+      terminationGracePeriodSeconds: 20
+      containers:
+        - name: core-api
+          image: rethink-rs-boilerplate:latest
+          command:
+            - "/bin/sh"
+            - "-c"
+            - |
+              ORD=${HOSTNAME##*-}
+              NODE_ID=$((ORD + 1))
+              PEERS="1=core-api-0.core-api-mesh:9100@http://core-api-0.core-api-mesh:8080,2=core-api-1.core-api-mesh:9100@http://core-api-1.core-api-mesh:8080,3=core-api-2.core-api-mesh:9100@http://core-api-2.core-api-mesh:8080"
+              JOIN_FLAG=""
+              if [ "$NODE_ID" -gt 3 ]; then
+                JOIN_FLAG="--join=core-api-0.core-api-mesh:9100"
+              fi
+              exec /usr/local/bin/reference-core-api \
+                --node-id="$NODE_ID" \
+                --http-listen=0.0.0.0:8080 \
+                --mesh-listen=0.0.0.0:9100 \
+                --advertise-http="http://${HOSTNAME}.core-api-mesh:8080" \
+                --advertise-mesh="${HOSTNAME}.core-api-mesh:9100" \
+                --peers="$PEERS" \
+                --certs-dir=/etc/cluster-certs \
+                --data-dir=/var/lib/rethinkrs \
+                --migrations-dir=/etc/platform/migrations \
+                $JOIN_FLAG
+          ports:
+            - containerPort: 8080
+              name: http
+            - containerPort: 9100
+              name: mesh
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+            periodSeconds: 2
+            failureThreshold: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/rethinkrs
+            - name: certs
+              mountPath: /etc/cluster-certs
+              readOnly: true
+      volumes:
+        - name: certs
+          secret:
+            secretName: core-api-mtls-certs
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 50Gi

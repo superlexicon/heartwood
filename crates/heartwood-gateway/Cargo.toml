@@ -1,0 +1,29 @@
+[package]
+name = "heartwood-gateway"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+bytes.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+hex.workspace = true
+uuid.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+futures-util.workspace = true
+axum.workspace = true
+tonic.workspace = true
+prost.workspace = true
+tracing.workspace = true
+heartwood-btree.workspace = true
+heartwood-sql.workspace = true
+heartwood-blobs.workspace = true
+heartwood-storage.workspace = true
+heartwood-bft.workspace = true
+
+[build-dependencies]
+tonic-build.workspace = true

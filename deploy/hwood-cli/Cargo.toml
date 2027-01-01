@@ -1,0 +1,28 @@
+[package]
+name = "hwood-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "hwood"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+clap.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+heartwood.workspace = true
+heartwood-bft.workspace = true
+heartwood-blobs.workspace = true
+heartwood-mesh.workspace = true
+heartwood-sdk.workspace = true
+heartwood-storage.workspace = true
+reference-core-api = { path = "../../apps/reference-core-api" }
+reference-side-app = { path = "../../apps/reference-side-app" }

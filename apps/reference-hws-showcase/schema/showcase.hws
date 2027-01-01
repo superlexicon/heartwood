@@ -1,0 +1,209 @@
+// Heartwood Reference `.hws` Showcase Schema for Flutter UI + Rust Core
+// Demonstrates:
+// 1. Multi-role fine-grained RBAC (`role kyc_admin`, `role support_admin`)
+// 2. Self-custodial Dual-Key `principal Account` with BOTH:
+//    - `@e2ee(decrypt_by: [kyc_admin])` role-escrowed PII (`tax_id`)
+//    - bare `@e2ee` user-only zero-knowledge secret (`private_vault_note`)
+// 3. Conflict-free `LEDGER(min: 0)` `Wallet` entity with `@e2ee` memo
+// 4. `timeseries AccountActivity` with automatic retention
+// 5. Normalized-to-document `projection` hydration
+// 6. Per-principal encrypted `stream` (`SSE` over HTTP/2 + `ack: required` proof-of-delivery)
+// 7. Signed user (`auth: principal`) and operational admin (`auth: admin(...)`) endpoints
+
+schema heartwood_showcase v1;
+
+role kyc_admin {
+    permissions: [
+        "kyc:read",
+        "kyc:approve",
+        "kyc:decrypt",
+        "ops:metrics"
+    ]
+}
+
+role support_admin {
+    permissions: [
+        "tickets:read",
+        "accounts:read",
+        "accounts:freeze"
+    ]
+}
+
+principal Account {
+    id: UUID @pk @default(uuid_v7),
+    email: TEXT @unique @validate(email),
+    display_name: TEXT @validate(len: 2..=64),
+    auth_key: PUBKEY,
+    tax_id: TEXT @e2ee(decrypt_by: [kyc_admin]),
+    private_vault_note: TEXT @e2ee,
+    kyc_status: TEXT @default("PENDING"),
+    reviewed_by: TEXT?,
+    created_at: TIMESTAMP @default(hlc_now)
+} with history;
+
+entity Wallet {
+    id: UUID @pk @default(uuid_v7),
+    account_id: UUID @owner(Account.id) @index,
+    label: TEXT @validate(len: 1..=48),
+    memo: TEXT @e2ee,
+    balance: LEDGER(min: 0) @default(0)
+} with history;
+
+timeseries AccountActivity {
+    ts: TIMESTAMP @default(hlc_now),
+    account_id: UUID @index,
+    kind: TEXT,
+    amount_cents: BIGINT
+} retention: 30d;
+
+projection AccountProfileDoc on Account {
+    id,
+    email,
+    display_name,
+    tax_id,
+    private_vault_note,
+    kyc_status,
+    reviewed_by,
+    created_at
+}
+
+projection WalletRealtimeDoc on Wallet {
+    id,
+    label,
+    memo,
+    balance,
+    owner: Account {
+        id,
+        email,
+        display_name,
+        kyc_status
+    }
+}
+
+stream my_wallets -> WalletRealtimeDoc
+    auth: principal
+    ack: required
+    where: Wallet.account_id == @principal.id;
+
+endpoint GET "/api/v1/account/me" {
+    auth: principal
+    request {}
+    response {
+        items: list<AccountProfileDoc>,
+        applied_lsn: BIGINT
+    }
+    query: SELECT id FROM Account WHERE id == @principal.id;
+}
+
+endpoint PUT "/api/v1/account/vault-note" {
+    auth: principal
+    request {
+        private_vault_note: TEXT @e2ee
+    }
+    response {
+        commit_lsn: BIGINT
+    }
+    atomic {
+        UPDATE Account
+            SET private_vault_note = @req.private_vault_note
+            WHERE id == @principal.id;
+    }
+}
+
+endpoint POST "/api/v1/wallets/create" {
+    auth: principal
+    request {
+        wallet_id: UUID,
+        label: TEXT @validate(len: 1..=48),
+        memo: TEXT @e2ee,
+        initial_balance: BIGINT @validate(range: 0..=10_000_000)
+    }
+    response {
+        commit_lsn: BIGINT
+    }
+    atomic {
+        INSERT INTO Wallet (id, account_id, label, memo, balance)
+            VALUES (@req.wallet_id, @principal.id, @req.label, @req.memo, @req.initial_balance);
+        INSERT INTO AccountActivity (ts, account_id, kind, amount_cents)
+            VALUES (:hlc_now, @principal.id, 'WALLET_CREATED', @req.initial_balance);
+    }
+}
+
+endpoint POST "/api/v1/wallets/credit" {
+    auth: principal
+    request {
+        wallet_id: UUID,
+        amount: BIGINT @validate(range: 1..=10_000_000)
+    }
+    response {
+        commit_lsn: BIGINT,
+        new_balance: LEDGER
+    }
+    atomic {
+        assert exists(SELECT 1 FROM Wallet WHERE id == @req.wallet_id AND account_id == @principal.id)
+            else 403 "Not wallet owner";
+        INSERT INTO AccountActivity (ts, account_id, kind, amount_cents)
+            VALUES (:hlc_now, @principal.id, 'WALLET_CREDIT', @req.amount);
+        UPDATE Wallet
+            SET balance = CREDIT(balance, @req.amount)
+            WHERE id == @req.wallet_id
+            RETURNING balance AS new_balance;
+    }
+}
+
+endpoint POST "/api/v1/wallets/debit" {
+    auth: principal
+    request {
+        wallet_id: UUID,
+        amount: BIGINT @validate(range: 1..=10_000_000)
+    }
+    response {
+        commit_lsn: BIGINT,
+        new_balance: LEDGER
+    }
+    atomic {
+        assert exists(SELECT 1 FROM Wallet WHERE id == @req.wallet_id AND account_id == @principal.id)
+            else 403 "Not wallet owner";
+        INSERT INTO AccountActivity (ts, account_id, kind, amount_cents)
+            VALUES (:hlc_now, @principal.id, 'WALLET_DEBIT', @req.amount);
+        UPDATE Wallet
+            SET balance = DEBIT(balance, @req.amount)
+            WHERE id == @req.wallet_id
+            RETURNING balance AS new_balance;
+    }
+}
+
+endpoint GET "/api/v1/wallets" {
+    auth: principal
+    request {}
+    response {
+        items: list<WalletRealtimeDoc>,
+        applied_lsn: BIGINT
+    }
+    query: SELECT id FROM Wallet WHERE account_id == @principal.id;
+}
+
+endpoint GET "/api/v1/admin/kyc/queue" {
+    auth: admin(perm: "kyc:read")
+    request {}
+    response {
+        items: list<AccountProfileDoc>,
+        applied_lsn: BIGINT
+    }
+    query: SELECT id FROM Account;
+}
+
+endpoint POST "/api/v1/admin/kyc/approve" {
+    auth: admin(perm: "kyc:approve")
+    request {
+        account_id: UUID
+    }
+    response {
+        commit_lsn: BIGINT
+    }
+    atomic {
+        UPDATE Account
+            SET kyc_status = 'APPROVED', reviewed_by = @admin.id
+            WHERE id == @req.account_id;
+    }
+}

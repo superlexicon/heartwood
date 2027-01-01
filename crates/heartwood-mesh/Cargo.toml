@@ -1,0 +1,33 @@
+[package]
+name = "heartwood-mesh"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+parking_lot.workspace = true
+dashmap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bincode.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+prost.workspace = true
+rustls.workspace = true
+rcgen.workspace = true
+ring.workspace = true
+tracing.workspace = true
+heartwood-blobs.workspace = true
+heartwood-bft.workspace = true
+heartwood-storage.workspace = true
+
+[build-dependencies]
+tonic-build.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+uuid.workspace = true
+heartwood-sql.workspace = true
+heartwood-btree.workspace = true

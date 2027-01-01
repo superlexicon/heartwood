@@ -1,0 +1,45 @@
+services:
+  hwood-gen-certs:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command:
+      - gen-certs
+      - --platform
+      - heartwood-identity-ledger
+      - --nodes
+      - "5"
+      - --out-dir
+      - /certs
+    volumes:
+      - heartwood-certs:/certs
+
+  heartwood-cluster:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    depends_on:
+      hwood-gen-certs:
+        condition: service_completed_successfully
+    command:
+      - up
+      - --nodes
+      - "5"
+      - --base-http-port
+      - "18080"
+      - --data-dir
+      - /var/lib/heartwood
+    ports:
+      - "18080-18084:18080-18084"
+    volumes:
+      - heartwood-certs:/certs:ro
+      - heartwood-data:/var/lib/heartwood
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:18080/readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  heartwood-certs:
+  heartwood-data:

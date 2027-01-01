@@ -1,0 +1,29 @@
+[package]
+name = "heartwood-client-core"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "heartwood_client_core"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+blake3.workspace = true
+chacha20poly1305.workspace = true
+dashmap.workspace = true
+futures-util.workspace = true
+heartwood-bft.workspace = true
+heartwood-schema.workspace = true
+heartwood-wal.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+reference-hws-showcase = { path = "../../apps/reference-hws-showcase" }
+tempfile.workspace = true

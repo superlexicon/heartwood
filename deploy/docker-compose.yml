@@ -1,0 +1,119 @@
+services:
+  cert-init:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    entrypoint: ["/usr/local/bin/cluster-cli"]
+    command: ["gen-certs", "--platform", "identity-platform", "--nodes", "9", "--out-dir", "/certs"]
+    volumes:
+      - cluster_certs:/certs
+
+  api-node-1:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    depends_on:
+      cert-init:
+        condition: service_completed_successfully
+    command:
+      - "--node-id=1"
+      - "--http-listen=0.0.0.0:8080"
+      - "--mesh-listen=0.0.0.0:9100"
+      - "--advertise-http=http://api-node-1:8080"
+      - "--advertise-mesh=api-node-1:9100"
+      - "--peers=1=api-node-1:9100@http://api-node-1:8080,2=api-node-2:9100@http://api-node-2:8080,3=api-node-3:9100@http://api-node-3:8080"
+      - "--certs-dir=/certs"
+      - "--data-dir=/var/lib/rethinkrs"
+      - "--migrations-dir=/etc/platform/migrations"
+    environment:
+      PLATFORM_SECRET: "change-me-in-prod-platform-secret-key"
+      S3_ACCESS_KEY: "AKIA_PLATFORM_CORE"
+      S3_SECRET_KEY: "platform_s3_secret_key_change_me"
+    volumes:
+      - cluster_certs:/certs:ro
+      - node1_data:/var/lib/rethinkrs
+    stop_grace_period: 15s
+
+  api-node-2:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    depends_on:
+      cert-init:
+        condition: service_completed_successfully
+    command:
+      - "--node-id=2"
+      - "--http-listen=0.0.0.0:8080"
+      - "--mesh-listen=0.0.0.0:9100"
+      - "--advertise-http=http://api-node-2:8080"
+      - "--advertise-mesh=api-node-2:9100"
+      - "--peers=1=api-node-1:9100@http://api-node-1:8080,2=api-node-2:9100@http://api-node-2:8080,3=api-node-3:9100@http://api-node-3:8080"
+      - "--certs-dir=/certs"
+      - "--data-dir=/var/lib/rethinkrs"
+      - "--migrations-dir=/etc/platform/migrations"
+    environment:
+      PLATFORM_SECRET: "change-me-in-prod-platform-secret-key"
+      S3_ACCESS_KEY: "AKIA_PLATFORM_CORE"
+      S3_SECRET_KEY: "platform_s3_secret_key_change_me"
+    volumes:
+      - cluster_certs:/certs:ro
+      - node2_data:/var/lib/rethinkrs
+    stop_grace_period: 15s
+
+  api-node-3:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    depends_on:
+      cert-init:
+        condition: service_completed_successfully
+    command:
+      - "--node-id=3"
+      - "--http-listen=0.0.0.0:8080"
+      - "--mesh-listen=0.0.0.0:9100"
+      - "--advertise-http=http://api-node-3:8080"
+      - "--advertise-mesh=api-node-3:9100"
+      - "--peers=1=api-node-1:9100@http://api-node-1:8080,2=api-node-2:9100@http://api-node-2:8080,3=api-node-3:9100@http://api-node-3:8080"
+      - "--certs-dir=/certs"
+      - "--data-dir=/var/lib/rethinkrs"
+      - "--migrations-dir=/etc/platform/migrations"
+    environment:
+      PLATFORM_SECRET: "change-me-in-prod-platform-secret-key"
+      S3_ACCESS_KEY: "AKIA_PLATFORM_CORE"
+      S3_SECRET_KEY: "platform_s3_secret_key_change_me"
+    volumes:
+      - cluster_certs:/certs:ro
+      - node3_data:/var/lib/rethinkrs
+    stop_grace_period: 15s
+
+  api-lb:
+    image: nginx:1.27-alpine
+    depends_on:
+      - api-node-1
+      - api-node-2
+      - api-node-3
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./nginx-lb.conf:/etc/nginx/nginx.conf:ro
+
+  welcome-side-app:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    depends_on:
+      - api-node-1
+      - api-node-2
+      - api-node-3
+    entrypoint: ["/usr/local/bin/reference-side-app"]
+    command:
+      - "--endpoints=http://api-node-1:8080,http://api-node-2:8080,http://api-node-3:8080"
+      - "--platform-secret=change-me-in-prod-platform-secret-key"
+      - "--s3-access-key=AKIA_PLATFORM_CORE"
+      - "--s3-secret-key=platform_s3_secret_key_change_me"
+
+volumes:
+  cluster_certs:
+  node1_data:
+  node2_data:
+  node3_data:
