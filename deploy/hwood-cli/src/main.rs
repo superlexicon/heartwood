@@ -163,6 +163,24 @@ enum Command {
         #[command(subcommand)]
         action: BackupAction,
     },
+    /// Runs a zero-secret dormant Standby Host Agent (`systemd` service) that wakes and drains+wipes
+    /// a non-voting Elastic Edge-Replica ONLY upon verifying a `>= Q` (`4-of-5`) Core Validator `AutoscaleLeaseCert`
+    StandbyAgent {
+        #[arg(long, default_value = "127.0.0.1:19440")]
+        listen: SocketAddr,
+        #[arg(long)]
+        genesis: PathBuf,
+        #[arg(long)]
+        ca_cert_pem: PathBuf,
+        #[arg(long)]
+        node_cert_pem: PathBuf,
+        #[arg(long)]
+        node_key_pem: PathBuf,
+        #[arg(long)]
+        ed25519_key_file: PathBuf,
+        #[arg(long, default_value = "./standby-work")]
+        work_dir: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -491,6 +509,95 @@ async fn main() -> Result<()> {
             }
             BackupAction::Verify { backup_dir } => verify_backup_dir(&backup_dir),
         },
+        Command::StandbyAgent {
+            listen,
+            genesis,
+            ca_cert_pem,
+            node_cert_pem,
+            node_key_pem,
+            ed25519_key_file,
+            work_dir,
+        } => {
+            let raw_gen = std::fs::read_to_string(&genesis)
+                .with_context(|| format!("Failed reading genesis file {}", genesis.display()))?;
+            let gen_cfg: ClusterGenesisConfig = serde_json::from_str(&raw_gen)?;
+            let _ = gen_cfg.validate(false)?;
+            let ca_pem_str = std::fs::read_to_string(&ca_cert_pem)?;
+            let cert_pem_str = std::fs::read_to_string(&node_cert_pem)?;
+            let key_pem_str = std::fs::read_to_string(&node_key_pem)?;
+            let core_validators = gen_cfg.members.clone();
+            let quorum_size =
+                heartwood_bft::QuorumPolicy::compute(core_validators.len()).quorum_size;
+            let platform_name = gen_cfg.platform.clone();
+            let gen_arc = std::sync::Arc::new(gen_cfg);
+            let peers_arc = std::sync::Arc::new(core_validators.clone());
+            let key_file_arc = std::sync::Arc::new(ed25519_key_file);
+
+            let launcher: heartwood::ReplicaLauncherFn = std::sync::Arc::new(move |params| {
+                let g = std::sync::Arc::clone(&gen_arc);
+                let ca_s = ca_pem_str.clone();
+                let cert_s = cert_pem_str.clone();
+                let key_s = key_pem_str.clone();
+                let peers_c = std::sync::Arc::clone(&peers_arc);
+                let kf = std::sync::Arc::clone(&key_file_arc);
+                Box::pin(async move {
+                    let app = heartwood::HeartwoodApp::from_genesis(&g, false)?
+                        .node_role(heartwood::NodeRole::ElasticReplica);
+                    let ident = heartwood_mesh::NodeMtlsIdentity {
+                        platform_name: g.platform.clone(),
+                        node_id: params.replica_node_id,
+                        ca_pem: ca_s,
+                        cert_pem: cert_s,
+                        key_pem: key_s,
+                    };
+                    let http_port: u16 = params
+                        .replica_https_addr
+                        .rsplit(':')
+                        .next()
+                        .unwrap_or("18440")
+                        .parse()?;
+                    let cfg = NodeRuntimeConfig {
+                        node_id: params.replica_node_id,
+                        http_listen: format!("0.0.0.0:{http_port}").parse()?,
+                        mesh_listen: params.replica_mesh_addr.parse()?,
+                        advertise_http: params.replica_https_addr,
+                        advertise_mesh: params.replica_mesh_addr,
+                        data_dir: params.data_dir,
+                        bootstrap_members: (*peers_c).clone(),
+                        join_seed_mesh: None,
+                        identity: ident,
+                        platform_secret: g.platform.clone(),
+                        require_signed_blob_urls: g.durability.require_signed_blob_urls,
+                        ed25519_key_file: Some((*kf).clone()),
+                        governance_admin_pubkey: None,
+                        join_governance_sig: Vec::new(),
+                        disk_encryption_key: Some(params.ephemeral_ram_dek),
+                        sync_wal: false,
+                    };
+                    app.start_node(cfg).await
+                })
+            });
+
+            let mut agent = heartwood::spawn_standby_host_agent(
+                heartwood::StandbyAgentConfig {
+                    listen_addr: listen,
+                    platform_name,
+                    core_validators,
+                    quorum_size,
+                    work_dir,
+                },
+                launcher,
+            )
+            .await?;
+            tracing::info!(
+                listen = %agent.listen_addr,
+                quorum_size,
+                "Heartwood StandbyHostAgent dormant & listening for Q-of-N AutoscaleLeaseCert"
+            );
+            tokio::signal::ctrl_c().await?;
+            agent.shutdown().await;
+            Ok(())
+        }
     }
 }
 

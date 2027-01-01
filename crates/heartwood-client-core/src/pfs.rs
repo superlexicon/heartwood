@@ -9,7 +9,7 @@ use std::time::Duration;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use dashmap::DashMap;
-use heartwood_bft::RollbackMultisigPolicy;
+use heartwood_bft::{AutoscaleLeaseCert, PeerNode, QuorumPolicy, RollbackMultisigPolicy};
 use parking_lot::RwLock;
 use reqwest::Method;
 use ring::agreement::{
@@ -216,6 +216,8 @@ pub struct PfsClusterTransport {
     pub roster_pubkeys: BTreeMap<u64, [u8; 32]>,
     pub pinned_superadmin_policy: Option<RollbackMultisigPolicy>,
     pub http: reqwest::Client,
+    elastic_endpoints: RwLock<Vec<String>>,
+    elastic_pubkeys: RwLock<BTreeMap<u64, [u8; 32]>>,
     session: RwLock<Arc<PfsSessionKeys>>,
     endpoint_sessions: DashMap<String, Arc<PfsSessionKeys>>,
     rr_cursor: AtomicUsize,
@@ -273,11 +275,108 @@ impl PfsClusterTransport {
             roster_pubkeys,
             pinned_superadmin_policy,
             http,
+            elastic_endpoints: RwLock::new(Vec::new()),
+            elastic_pubkeys: RwLock::new(BTreeMap::new()),
             session: RwLock::new(keys_arc),
             endpoint_sessions,
             rr_cursor: AtomicUsize::new(0),
             causal_min_lsn: AtomicU64::new(0),
         }))
+    }
+
+    /// Snapshot of all currently active cluster endpoints (5 Core Validators + verified Elastic Replicas).
+    pub fn active_endpoints(&self) -> Vec<String> {
+        let el = self.elastic_endpoints.read();
+        let mut all = Vec::with_capacity(self.endpoints.len() + el.len());
+        all.extend(self.endpoints.iter().cloned());
+        for ep in el.iter() {
+            if !all.contains(ep) {
+                all.push(ep.clone());
+            }
+        }
+        all
+    }
+
+    fn combined_roster_pubkeys(&self) -> BTreeMap<u64, [u8; 32]> {
+        let mut map = self.elastic_pubkeys.read().clone();
+        // Pinned genesis Core Validator pubkeys ALWAYS take precedence over dynamic entries!
+        for (&nid, &pk) in &self.roster_pubkeys {
+            map.insert(nid, pk);
+        }
+        map
+    }
+
+    /// Verifies every advertised Elastic Edge-Replica's `AutoscaleLeaseCert` offline against the
+    /// client's pinned genesis Core Validator `Ed25519` quorum (`Q = 4` of `5`) before routing traffic
+    /// to it, and evicts sessions for any scaled-down/draining replicas!
+    pub fn sync_verified_elastic_endpoints(
+        &self,
+        discovery_resp: &serde_json::Value,
+    ) -> Result<Vec<String>, String> {
+        let core_n = self.roster_pubkeys.len();
+        let quorum_size = QuorumPolicy::compute(core_n).quorum_size;
+        let core_peers: Vec<PeerNode> = self
+            .roster_pubkeys
+            .iter()
+            .map(|(&node_id, &ed25519_pubkey)| PeerNode {
+                node_id,
+                mesh_addr: String::new(),
+                http_addr: String::new(),
+                ed25519_pubkey,
+                failure_domain: String::new(),
+            })
+            .collect();
+
+        let mut new_eps = Vec::new();
+        let mut new_pks = BTreeMap::new();
+        let now_ms = current_ms();
+
+        if let Some(arr) = discovery_resp
+            .get("active_elastic_replicas")
+            .and_then(|v| v.as_array())
+        {
+            for item in arr {
+                let rid = item
+                    .get("replica_node_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| "Missing replica_node_id in endpoint discovery".to_string())?;
+                if self.roster_pubkeys.contains_key(&rid) {
+                    return Err(format!(
+                        "MITM rejected: elastic replica {rid} collides with pinned Core Validator ID"
+                    ));
+                }
+                let https_addr = item
+                    .get("https_addr")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing https_addr on elastic replica".to_string())?;
+                let cert_val = item
+                    .get("lease_cert")
+                    .ok_or_else(|| format!("Missing Q-of-N lease_cert on elastic replica {rid}"))?;
+                let cert: AutoscaleLeaseCert = serde_json::from_value(cert_val.clone())
+                    .map_err(|e| format!("Invalid AutoscaleLeaseCert on replica {rid}: {e}"))?;
+                if cert.replica_node_id != rid || cert.replica_https_addr != https_addr {
+                    return Err(format!(
+                        "MITM mismatch between advertised replica {rid} and signed AutoscaleLeaseCert"
+                    ));
+                }
+                cert.verify(&self.platform, &core_peers, quorum_size, now_ms)?;
+                let pk = cert.decode_replica_pubkey()?;
+                new_eps.push(https_addr.to_string());
+                new_pks.insert(rid, pk);
+            }
+        }
+
+        // Evict cached PFS sessions for any retired/scaled-down elastic replica endpoints
+        let prev_eps = self.elastic_endpoints.read().clone();
+        for old_ep in prev_eps {
+            if !new_eps.contains(&old_ep) && !self.endpoints.contains(&old_ep) {
+                self.endpoint_sessions.remove(&old_ep);
+            }
+        }
+
+        *self.elastic_pubkeys.write() = new_pks;
+        *self.elastic_endpoints.write() = new_eps;
+        Ok(self.active_endpoints())
     }
 
     pub fn current_session(&self) -> Arc<PfsSessionKeys> {
@@ -310,11 +409,12 @@ impl PfsClusterTransport {
             }
         }
         let single = [base.to_string()];
+        let combined_pks = self.combined_roster_pubkeys();
         let (_, fresh_keys) = perform_handshake(
             &self.http,
             &self.platform,
             &single,
-            &self.roster_pubkeys,
+            &combined_pks,
             true,
         )
         .await?;
@@ -476,12 +576,13 @@ impl PfsClusterTransport {
         header_signer: Option<&(dyn Fn(&str) -> Vec<(String, String)> + Send + Sync)>,
         plaintext_body: &[u8],
     ) -> Result<(u16, Vec<u8>, String), String> {
+        let active_eps = self.active_endpoints();
         let start_idx = self.rr_cursor.fetch_add(1, Ordering::Relaxed);
-        let n_ep = self.endpoints.len();
+        let n_ep = active_eps.len();
         let mut last_net_err = String::new();
 
         for offset in 0..n_ep {
-            let base = &self.endpoints[(start_idx + offset) % n_ep];
+            let base = &active_eps[(start_idx + offset) % n_ep];
             let sess = match self.ensure_endpoint_session(base).await {
                 Ok(s) => s,
                 Err(e) => {
@@ -615,13 +716,14 @@ impl PfsClusterTransport {
         extra_headers: &[(String, String)],
         header_signer: Option<&(dyn Fn(&str) -> Vec<(String, String)> + Send + Sync)>,
     ) -> Result<(reqwest::Response, Arc<PfsSessionKeys>, String), String> {
+        let active_eps = self.active_endpoints();
         let start_idx = self.rr_cursor.fetch_add(1, Ordering::Relaxed);
-        let n_ep = self.endpoints.len();
+        let n_ep = active_eps.len();
         let min_lsn = self.causal_lsn();
         let mut last_err = String::new();
 
         for offset in 0..n_ep {
-            let base = &self.endpoints[(start_idx + offset) % n_ep];
+            let base = &active_eps[(start_idx + offset) % n_ep];
             let sess = match self.ensure_endpoint_session(base).await {
                 Ok(s) => s,
                 Err(e) => {

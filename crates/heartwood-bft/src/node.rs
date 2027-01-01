@@ -17,8 +17,20 @@ use crate::dag_wal::{
 };
 use crate::hlc::HlcClock;
 use crate::transport::{
-    BroadcastAck, DagTransport, JoinClusterBundle, StateSnapshotDescriptor,
+    BroadcastAck, DagTransport, ForwardedWriteResult, JoinClusterBundle, StateSnapshotDescriptor,
 };
+
+/// Operational role of a Heartwood node within the cluster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum NodeRole {
+    /// Immutable voting BFT validator (`Nodes 1..=5`, $Q = 4, f = 1$).
+    #[default]
+    CoreValidator,
+    /// Non-voting Elastic Edge-Replica (`Nodes 6..5+K`): streams verified committed waves & CoW
+    /// snapshots, serves local `~1.5 us` reads, encrypted `SSE` streams, `X25519` PFS handshakes,
+    /// and L7 PoW edge filtering, and forwards pre-verified mutations into the Core Validator ring.
+    ElasticReplica,
+}
 
 /// Client acknowledgement guarantee level on Mysticeti-BFT writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,11 +69,14 @@ pub struct ClusterStatusSnapshot {
     pub retained_dag_vertices: usize,
     #[serde(default)]
     pub snapshot_fast_forwards: u64,
+    #[serde(default)]
+    pub node_role: NodeRole,
 }
 
 #[derive(Debug, Clone)]
 pub struct MysticetiConfig {
     pub node_id: u64,
+    pub node_role: NodeRole,
     pub advertise_mesh: String,
     pub advertise_http: String,
     pub max_batch_txs: usize,
@@ -92,6 +107,7 @@ impl MysticetiConfig {
     pub fn fast_lan(node_id: u64, advertise_mesh: String, advertise_http: String) -> Self {
         Self {
             node_id,
+            node_role: NodeRole::CoreValidator,
             advertise_mesh,
             advertise_http,
             max_batch_txs: 512,
@@ -110,6 +126,7 @@ impl MysticetiConfig {
     pub fn strict_durable(node_id: u64, advertise_mesh: String, advertise_http: String) -> Self {
         Self {
             node_id,
+            node_role: NodeRole::CoreValidator,
             advertise_mesh,
             advertise_http,
             max_batch_txs: 512,
@@ -157,6 +174,11 @@ impl MysticetiConfig {
 
     pub fn with_joining_via_seed(mut self, joining: bool) -> Self {
         self.is_joining_via_seed = joining;
+        self
+    }
+
+    pub fn with_node_role(mut self, role: NodeRole) -> Self {
+        self.node_role = role;
         self
     }
 }
@@ -831,8 +853,15 @@ impl MysticetiNode {
             cfg.disk_encryption_key,
         )?;
         let mut core_state = DagCoreState::new(initial_members, &meta, db.applied_lsn());
+        if cfg.node_role == NodeRole::ElasticReplica {
+            // Non-voting Elastic Replicas NEVER enter `members` so Core Validator quorum Q stays invariant!
+            core_state.members.remove(&cfg.node_id);
+        }
         if cfg.enforce_multi_provider_isolation {
-            if cfg.is_joining_via_seed && meta.members.is_empty() {
+            if cfg.node_role == NodeRole::ElasticReplica {
+                let active_members: Vec<PeerNode> = core_state.members.values().cloned().collect();
+                validate_multi_provider_diversity(&active_members)?;
+            } else if cfg.is_joining_via_seed && meta.members.is_empty() {
                 if cfg.failure_domain.trim().is_empty() {
                     return Err(ConsensusError::InvalidVertex {
                         author: cfg.node_id,
@@ -936,13 +965,23 @@ impl MysticetiNode {
         node.drain_ready_waves()?;
 
         node.spawn_wave_applier();
-        node.spawn_dag_driver();
+        if node.cfg.node_role == NodeRole::CoreValidator {
+            node.spawn_dag_driver();
+        }
         node.spawn_anti_entropy_sync();
         Ok(node)
     }
 
     pub fn node_id(&self) -> u64 {
         self.cfg.node_id
+    }
+
+    pub fn node_role(&self) -> NodeRole {
+        self.cfg.node_role
+    }
+
+    pub fn is_elastic_replica(&self) -> bool {
+        self.cfg.node_role == NodeRole::ElasticReplica
     }
 
     pub fn signing_public_key_bytes(&self) -> [u8; 32] {
@@ -1068,14 +1107,163 @@ impl MysticetiNode {
             pruned_through_round: g.pruned_through_round,
             retained_dag_vertices: g.active_vertices.len(),
             snapshot_fast_forwards: self.snapshot_fast_forwards.load(Ordering::Relaxed),
+            node_role: self.cfg.node_role,
         }
     }
 
+    /// Synchronizes a newly booted `ElasticReplica` up to the `(f + 1)`-verified Core Validator
+    /// quorum head LSN via chunked MVCC snapshot fast-forward + tail DAG round catch-up.
+    pub async fn sync_replica_to_quorum_head(self: &Arc<Self>) -> Result<u64, ConsensusError> {
+        let peers: Vec<PeerNode> = {
+            let g = self.core.lock();
+            g.members
+                .values()
+                .filter(|m| !g.quarantined_equivocators.contains_key(&m.node_id))
+                .cloned()
+                .collect()
+        };
+        if peers.is_empty() {
+            return Ok(self.db.applied_lsn());
+        }
+        let _ = self.try_fast_forward_via_bft_snapshot(&peers).await;
+        let mut head_lsns = Vec::new();
+        let mut need_snap = false;
+        for p in &peers {
+            if let Ok(st) = self.transport.read_head_lsn(p).await {
+                head_lsns.push(st.committed_wave_lsn);
+                let (next_undecided, max_active) = {
+                    let g = self.core.lock();
+                    (g.next_undecided_round, g.max_active_round)
+                };
+                if st.pruned_through_round >= next_undecided
+                    && st.committed_wave_lsn > self.db.applied_lsn()
+                {
+                    need_snap = true;
+                    break;
+                }
+                let mut cur_r = next_undecided.min(max_active).saturating_sub(2).max(1);
+                for _ in 0..8 {
+                    if cur_r > st.max_round {
+                        break;
+                    }
+                    match self.transport.fetch_vertices_from_round(p, cur_r, 128).await {
+                        Ok(batch) if !batch.is_empty() => {
+                            let mut max_seen = cur_r;
+                            for v in batch {
+                                if v.round > max_seen {
+                                    max_seen = v.round;
+                                }
+                                let _ = self.receive_remote_vertex(v);
+                            }
+                            cur_r = max_seen + 1;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+        if need_snap {
+            let _ = self.try_fast_forward_via_bft_snapshot(&peers).await;
+        }
+        let _ = self.drain_ready_waves();
+        if head_lsns.is_empty() {
+            return Ok(self.db.applied_lsn());
+        }
+        head_lsns.sort_unstable_by(|a, b| b.cmp(a));
+        let max_f = self.core.lock().policy().max_faults;
+        let target_lsn = head_lsns[max_f.min(head_lsns.len() - 1)];
+        let reached = self
+            .db
+            .wait_for_lsn(target_lsn, Duration::from_secs(4))
+            .await
+            .unwrap_or_else(|_| self.db.applied_lsn());
+        Ok(reached)
+    }
+
+    async fn forward_write_to_core_validators(
+        self: &Arc<Self>,
+        cmd: StateMachineCmd,
+        guaranteed_inclusion_only: bool,
+    ) -> Result<ForwardedWriteResult, ConsensusError> {
+        let peers: Vec<PeerNode> = {
+            let g = self.core.lock();
+            g.members
+                .values()
+                .filter(|m| !g.quarantined_equivocators.contains_key(&m.node_id))
+                .cloned()
+                .collect()
+        };
+        if peers.is_empty() {
+            return Err(ConsensusError::QuorumUnavailable(
+                "No Core Validators available for Elastic Replica write forwarding".into(),
+            ));
+        }
+        let start = (*blake3::hash(cmd.idempotency_key.as_bytes()).as_bytes())[0] as usize;
+        let mut last_err = None;
+        for offset in 0..peers.len() {
+            let target = &peers[(start + offset) % peers.len()];
+            match self
+                .transport
+                .forward_client_write(target, cmd.clone(), guaranteed_inclusion_only)
+                .await
+            {
+                Ok(res) => {
+                    if let ForwardedWriteResult::Executed { committed_lsn, .. } = &res {
+                        if *committed_lsn > self.db.applied_lsn() {
+                            let cur_r = {
+                                let g = self.core.lock();
+                                g.next_undecided_round
+                                    .min(g.max_active_round)
+                                    .saturating_sub(2)
+                                    .max(1)
+                            };
+                            if let Ok(batch) = self
+                                .transport
+                                .fetch_vertices_from_round(target, cur_r, 128)
+                                .await
+                            {
+                                for v in batch {
+                                    let _ = self.receive_remote_vertex(v);
+                                }
+                            }
+                            let _ = self.drain_ready_waves();
+                            if *committed_lsn > self.db.applied_lsn() {
+                                let _ = self.sync_replica_to_quorum_head().await;
+                            }
+                            let _ = self
+                                .db
+                                .wait_for_lsn(*committed_lsn, Duration::from_secs(2))
+                                .await;
+                        }
+                    }
+                    return Ok(res);
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            ConsensusError::QuorumUnavailable("All Core Validators unreachable".into())
+        }))
+    }
+
     /// Submits a deterministic write in `AckMode::Executed` (`1.5 RTT` / 3 message delays).
-    /// Any active node proposes directly into the DAG with zero leader forwarding hop!
-    pub async fn submit_write(&self, cmd: StateMachineCmd) -> Result<CmdOutcome, ConsensusError> {
+    /// Core Validators propose directly into the DAG; non-voting Elastic Replicas forward over SPIFFE mTLS!
+    pub async fn submit_write(
+        self: &Arc<Self>,
+        cmd: StateMachineCmd,
+    ) -> Result<CmdOutcome, ConsensusError> {
         if self.stopped.load(Ordering::Acquire) {
             return Err(ConsensusError::NodeStopped);
+        }
+        if self.is_elastic_replica() {
+            return match self.forward_write_to_core_validators(cmd, false).await? {
+                ForwardedWriteResult::Executed { outcome, .. } => Ok(outcome),
+                ForwardedWriteResult::Included { .. } => Err(ConsensusError::Serialization(
+                    "Unexpected InclusionReceipt for Executed write".into(),
+                )),
+            };
         }
         let est_sz = estimate_cmd_wire_bytes(&cmd);
         if est_sz + 256 > self.cfg.max_vertex_bytes {
@@ -1111,11 +1299,19 @@ impl MysticetiNode {
     /// Submits a deterministic write in `AckMode::GuaranteedInclusion` (`1.0 RTT` / 2 message delays),
     /// returning as soon as `>= Q` peers cryptographically lock the vertex into round `r + 1`!
     pub async fn submit_write_guaranteed_inclusion(
-        &self,
+        self: &Arc<Self>,
         cmd: StateMachineCmd,
     ) -> Result<InclusionReceipt, ConsensusError> {
         if self.stopped.load(Ordering::Acquire) {
             return Err(ConsensusError::NodeStopped);
+        }
+        if self.is_elastic_replica() {
+            return match self.forward_write_to_core_validators(cmd, true).await? {
+                ForwardedWriteResult::Included { receipt } => Ok(receipt),
+                ForwardedWriteResult::Executed { .. } => Err(ConsensusError::Serialization(
+                    "Unexpected Executed outcome for GuaranteedInclusion write".into(),
+                )),
+            };
         }
         let est_sz = estimate_cmd_wire_bytes(&cmd);
         if est_sz + 256 > self.cfg.max_vertex_bytes {
@@ -1167,7 +1363,11 @@ impl MysticetiNode {
             return Ok(self.db.applied_lsn());
         }
 
-        let mut reported = vec![local_committed];
+        let mut reported = if self.is_elastic_replica() {
+            Vec::new()
+        } else {
+            vec![local_committed]
+        };
         let futs: Vec<_> = peers
             .iter()
             .map(|p| self.transport.read_head_lsn(p))
@@ -2510,8 +2710,13 @@ impl MysticetiNode {
 
     fn spawn_anti_entropy_sync(self: &Arc<Self>) {
         let node = Arc::clone(self);
+        let sync_period = if node.is_elastic_replica() {
+            Duration::from_millis(25)
+        } else {
+            Duration::from_millis(80)
+        };
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_millis(80));
+            let mut ticker = tokio::time::interval(sync_period);
             loop {
                 ticker.tick().await;
                 if node.stopped.load(Ordering::Acquire) {
@@ -2571,8 +2776,11 @@ impl MysticetiNode {
                         }
                     }
                     if let Ok(head) = node.transport.read_head_lsn(peer).await {
-                        if head.pruned_through_round >= local_next_undecided
-                            && head.committed_wave_lsn > local_committed_lsn
+                        if (head.pruned_through_round >= local_next_undecided
+                            && head.committed_wave_lsn > local_committed_lsn)
+                            || (node.is_elastic_replica()
+                                && local_committed_lsn == 0
+                                && head.committed_wave_lsn > 0)
                         {
                             need_bft_snapshot_fast_forward = true;
                             break;
@@ -2582,14 +2790,31 @@ impl MysticetiNode {
                             || (head.max_round == local_max_round && incomplete_top_round)
                             || !node.core.lock().buffered_orphans.is_empty()
                         {
-                            let start_r = local_max_round.saturating_sub(3).max(1);
-                            if let Ok(fetched) = node
-                                .transport
-                                .fetch_vertices_from_round(peer, start_r, 64)
-                                .await
-                            {
-                                for v in fetched {
-                                    let _ = node.receive_remote_vertex(v);
+                            let mut start_r = local_next_undecided
+                                .min(local_max_round)
+                                .saturating_sub(3)
+                                .max(1);
+                            for _ in 0..4 {
+                                match node
+                                    .transport
+                                    .fetch_vertices_from_round(peer, start_r, 128)
+                                    .await
+                                {
+                                    Ok(fetched) if !fetched.is_empty() => {
+                                        let count = fetched.len();
+                                        let mut max_r = start_r;
+                                        for v in fetched {
+                                            if v.round > max_r {
+                                                max_r = v.round;
+                                            }
+                                            let _ = node.receive_remote_vertex(v);
+                                        }
+                                        if count < 128 || max_r >= head.max_round {
+                                            break;
+                                        }
+                                        start_r = max_r + 1;
+                                    }
+                                    _ => break,
                                 }
                             }
                         }

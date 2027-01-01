@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 490" width="1200" height="490">
+  <defs>
+    <linearGradient id="bgTime" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#090D16"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="2" y="2" width="1196" height="486" rx="20" fill="url(#bgTime)" stroke="#1E293B" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="600" y="42" text-anchor="middle" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="23" font-weight="800">
+    WHEN DISASTER STRIKES: LEGACY FAILOVER &amp; BACKUPS vs. HEARTWOOD ZERO-RTO / ZERO-RPO
+  </text>
+  <text x="600" y="66" text-anchor="middle" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="13.5">
+    What happens the millisecond a server crashes, an attacker compromises a host, or a buggy deployment corrupts data?
+  </text>
+
+  <!-- Time Axis Header Pills -->
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" text-anchor="middle">
+    <rect x="240" y="86" width="210" height="26" rx="13" fill="#1E293B"/>
+    <text x="345" y="103" fill="#E2E8F0">t = 0 ms (Incident Hits)</text>
+
+    <rect x="470" y="86" width="220" height="26" rx="13" fill="#1E293B"/>
+    <text x="580" y="103" fill="#E2E8F0">t = 5 ms .. 45 sec</text>
+
+    <rect x="710" y="86" width="220" height="26" rx="13" fill="#1E293B"/>
+    <text x="820" y="103" fill="#E2E8F0">t = 1 min .. 30 min</text>
+
+    <rect x="950" y="86" width="216" height="26" rx="13" fill="#1E293B"/>
+    <text x="1058" y="103" fill="#E2E8F0">Bad Logic / Ransomware</text>
+  </g>
+
+  <!-- ================= TRACK 1: LEGACY MULTI-TIER STACK ================= -->
+  <rect x="28" y="126" width="1144" height="160" rx="14" fill="#160B10" stroke="#991B1B" stroke-width="1.5"/>
+
+  <!-- Left Label -->
+  <text x="48" y="176" fill="#F87171" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="15" font-weight="800">
+    Legacy Stack
+  </text>
+  <text x="48" y="196" fill="#FCA5A5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="12">
+    K8s + Primary/Replica
+  </text>
+  <text x="48" y="214" fill="#FCA5A5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="12">
+    + Nightly Snapshots
+  </text>
+  <rect x="48" y="232" width="166" height="32" rx="7" fill="#450A0A" stroke="#DC2626" stroke-width="1"/>
+  <text x="131" y="252" text-anchor="middle" fill="#FECACA" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">
+    RTO &gt; Mins/Hrs · RPO &gt; 0
+  </text>
+
+  <!-- Legacy Stage Boxes -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif">
+    <rect x="240" y="144" width="210" height="124" rx="10" fill="#231017" stroke="#7F1D1D" stroke-width="1.2"/>
+    <text x="256" y="168" fill="#FCA5A5" font-size="12.5" font-weight="700">1. Primary Dies / Rooted</text>
+    <text x="256" y="190" fill="#CBD5E1" font-size="11.5">Single-master DB stalls or</text>
+    <text x="256" y="208" fill="#CBD5E1" font-size="11.5">compromised CFT peer</text>
+    <text x="256" y="226" fill="#CBD5E1" font-size="11.5">injects trusted poison SQL.</text>
+    <text x="256" y="252" fill="#F87171" font-size="11" font-weight="700">HTTP 502 / 504 errors begin</text>
+
+    <rect x="470" y="144" width="220" height="124" rx="10" fill="#231017" stroke="#7F1D1D" stroke-width="1.2"/>
+    <text x="486" y="168" fill="#FCA5A5" font-size="12.5" font-weight="700">2. Detection &amp; Election Lag</text>
+    <text x="486" y="190" fill="#CBD5E1" font-size="11.5">LB healthchecks &amp; Patroni/Raft</text>
+    <text x="486" y="208" fill="#CBD5E1" font-size="11.5">wait 15-45s to declare leader</text>
+    <text x="486" y="226" fill="#CBD5E1" font-size="11.5">dead; unshipped WAL is lost.</text>
+    <text x="486" y="252" fill="#F87171" font-size="11" font-weight="700">Committed txns lost (RPO &gt; 0)</text>
+
+    <rect x="710" y="144" width="220" height="124" rx="10" fill="#231017" stroke="#7F1D1D" stroke-width="1.2"/>
+    <text x="726" y="168" fill="#FCA5A5" font-size="12.5" font-weight="700">3. Pool &amp; Cache Thrash</text>
+    <text x="726" y="190" fill="#CBD5E1" font-size="11.5">DNS/VIP flip stalls ORM pools;</text>
+    <text x="726" y="208" fill="#CBD5E1" font-size="11.5">Redis cache desyncs from new</text>
+    <text x="726" y="226" fill="#CBD5E1" font-size="11.5">DB master; Kafka lags behind.</text>
+    <text x="726" y="252" fill="#F87171" font-size="11" font-weight="700">Cascading microservice outage</text>
+
+    <rect x="950" y="144" width="204" height="124" rx="10" fill="#231017" stroke="#DC2626" stroke-width="1.4"/>
+    <text x="966" y="168" fill="#FCA5A5" font-size="12.5" font-weight="700">4. Offline Snapshot Restore</text>
+    <text x="966" y="190" fill="#CBD5E1" font-size="11.5">App taken OFFLINE for hours</text>
+    <text x="966" y="208" fill="#CBD5E1" font-size="11.5">or days to restore backup,</text>
+    <text x="966" y="226" fill="#CBD5E1" font-size="11.5">wiping valid recent customer</text>
+    <text x="966" y="252" fill="#F87171" font-size="11" font-weight="700">txns &amp; forensic audit trails!</text>
+  </g>
+
+  <!-- ================= TRACK 2: HEARTWOOD 5-NODE ALL-PEER BFT ================= -->
+  <rect x="28" y="304" width="1144" height="160" rx="14" fill="#071F1A" stroke="#10B981" stroke-width="1.8"/>
+
+  <!-- Left Label -->
+  <text x="48" y="352" fill="#34D399" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="15" font-weight="800">
+    Heartwood BFT
+  </text>
+  <text x="48" y="372" fill="#A7F3D0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="12">
+    5 Independent Clouds
+  </text>
+  <text x="48" y="390" fill="#A7F3D0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="12">
+    All-Peer Causal DAG
+  </text>
+  <rect x="48" y="408" width="166" height="32" rx="7" fill="#064E3B" stroke="#34D399" stroke-width="1.2"/>
+  <text x="131" y="428" text-anchor="middle" fill="#ECFDF5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">
+    RTO = 0 ms · RPO = 0
+  </text>
+
+  <!-- Heartwood Stage Boxes -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif">
+    <rect x="240" y="322" width="210" height="124" rx="10" fill="#0B2B24" stroke="#059669" stroke-width="1.2"/>
+    <text x="256" y="346" fill="#6EE7B7" font-size="12.5" font-weight="700">1. Zero Leader Bottleneck</text>
+    <text x="256" y="368" fill="#E2E8F0" font-size="11.5">Node 5 dies or gets rooted?</text>
+    <text x="256" y="386" fill="#E2E8F0" font-size="11.5">Nodes 1-4 are ALREADY</text>
+    <text x="256" y="404" fill="#E2E8F0" font-size="11.5">active proposers (Q = 4 of 5).</text>
+    <text x="256" y="430" fill="#34D399" font-size="11" font-weight="700">0 ms election stall · 0 drops</text>
+
+    <rect x="470" y="322" width="220" height="124" rx="10" fill="#0B2B24" stroke="#059669" stroke-width="1.2"/>
+    <text x="486" y="346" fill="#6EE7B7" font-size="12.5" font-weight="700">2. Instant Byzantine Slashing</text>
+    <text x="486" y="368" fill="#E2E8F0" font-size="11.5">Forged client sigs rejected by</text>
+    <text x="486" y="386" fill="#E2E8F0" font-size="11.5">peers; double-signed DAG fork</text>
+    <text x="486" y="404" fill="#E2E8F0" font-size="11.5">slashed by 1 honest witness.</text>
+    <text x="486" y="430" fill="#34D399" font-size="11" font-weight="700">Every quorum commit = 0 RPO</text>
+
+    <rect x="710" y="322" width="220" height="124" rx="10" fill="#0B2B24" stroke="#059669" stroke-width="1.2"/>
+    <text x="726" y="346" fill="#6EE7B7" font-size="12.5" font-weight="700">3. Auto Snapshot Self-Heal</text>
+    <text x="726" y="368" fill="#E2E8F0" font-size="11.5">Returning or replacement node</text>
+    <text x="726" y="386" fill="#E2E8F0" font-size="11.5">fast-forwards via (f+1)-verified</text>
+    <text x="726" y="404" fill="#E2E8F0" font-size="11.5">2 MiB B+Tree &amp; Blob chunks.</text>
+    <text x="726" y="430" fill="#34D399" font-size="11" font-weight="700">Rolling migrations run online</text>
+
+    <rect x="950" y="322" width="204" height="124" rx="10" fill="#0B2B24" stroke="#F59E0B" stroke-width="1.5"/>
+    <text x="966" y="346" fill="#FBBF24" font-size="12.5" font-weight="700">4. Live M-of-N AS-OF Rewind</text>
+    <text x="966" y="368" fill="#E2E8F0" font-size="11.5">2-of-3 Superadmin RollbackCert</text>
+    <text x="966" y="386" fill="#E2E8F0" font-size="11.5">deterministically rewinds bad</text>
+    <text x="966" y="404" fill="#E2E8F0" font-size="11.5">state ONLINE while keeping</text>
+    <text x="966" y="430" fill="#FBBF24" font-size="11" font-weight="700">100% of 7-Yr WORM history!</text>
+  </g>
+</svg>

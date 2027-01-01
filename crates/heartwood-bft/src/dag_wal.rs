@@ -159,6 +159,148 @@ impl NodeSigningIdentity {
     }
 }
 
+/// Verifies a validator/replica `Ed25519` proof signature produced via `MysticetiNode::sign_node_proof`.
+pub fn verify_node_proof_signature(
+    expected_pubkey: &[u8; 32],
+    proof_bytes: &[u8],
+    sig: &[u8],
+) -> bool {
+    let digest = *blake3::hash(proof_bytes).as_bytes();
+    let mut msg = Vec::with_capacity(SIGNING_DOMAIN_TAG.len() + 32);
+    msg.extend_from_slice(SIGNING_DOMAIN_TAG);
+    msg.extend_from_slice(&digest);
+    UnparsedPublicKey::new(&ED25519, expected_pubkey)
+        .verify(&msg, sig)
+        .is_ok()
+}
+
+/// Portable JSON-serializable `>= Q` (`4-of-5`) Core Validator quorum-signed lease certificate
+/// presented over HTTP/HTTPS to `hwood standby-agent` (`POST /agent/v1/lease/apply`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoscaleLeaseCert {
+    pub platform: String,
+    pub lease_epoch: u64,
+    pub action: heartwood_storage::AutoscaleAction,
+    pub replica_node_id: u64,
+    pub standby_agent_url: String,
+    pub replica_https_addr: String,
+    pub replica_mesh_addr: String,
+    pub replica_ed25519_pubkey_hex: String,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+    /// `validator_node_id -> hex-encoded 64-byte Ed25519 signature`
+    pub validator_signatures: BTreeMap<u64, String>,
+}
+
+impl AutoscaleLeaseCert {
+    pub fn from_record(rec: &heartwood_storage::AutoscaleLeaseRecord) -> Self {
+        let mut sigs = BTreeMap::new();
+        for (&vid, raw_sig) in &rec.validator_signatures {
+            sigs.insert(
+                vid,
+                raw_sig.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            );
+        }
+        Self {
+            platform: rec.platform.clone(),
+            lease_epoch: rec.lease_epoch,
+            action: rec.action,
+            replica_node_id: rec.replica_node_id,
+            standby_agent_url: rec.standby_agent_url.clone(),
+            replica_https_addr: rec.replica_https_addr.clone(),
+            replica_mesh_addr: rec.replica_mesh_addr.clone(),
+            replica_ed25519_pubkey_hex: rec
+                .replica_ed25519_pubkey
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+            issued_at_ms: rec.issued_at_ms,
+            expires_at_ms: rec.expires_at_ms,
+            validator_signatures: sigs,
+        }
+    }
+
+    pub fn decode_replica_pubkey(&self) -> Result<[u8; 32], String> {
+        let s = self.replica_ed25519_pubkey_hex.trim();
+        if s.len() != 64 {
+            return Err("replica_ed25519_pubkey_hex must be 64 hex chars".into());
+        }
+        let mut out = [0u8; 32];
+        for i in 0..32 {
+            out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16)
+                .map_err(|e| format!("Invalid hex in replica_ed25519_pubkey_hex: {e}"))?;
+        }
+        Ok(out)
+    }
+
+    /// Cryptographically verifies that `>= quorum_size` (`4` of `5`) DISTINCT pinned Core Validators
+    /// signed this exact `(platform, lease_epoch, action, replica_node_id, addrs, expires_at_ms)` lease!
+    pub fn verify(
+        &self,
+        expected_platform: &str,
+        core_validators: &[PeerNode],
+        quorum_size: usize,
+        now_ms: u64,
+    ) -> Result<usize, String> {
+        if self.platform != expected_platform {
+            return Err(format!(
+                "AutoscaleLeaseCert platform mismatch: expected '{expected_platform}', got '{}'",
+                self.platform
+            ));
+        }
+        if now_ms > self.expires_at_ms {
+            return Err(format!(
+                "AutoscaleLeaseCert expired at {} (now={now_ms})",
+                self.expires_at_ms
+            ));
+        }
+        let replica_pk = self.decode_replica_pubkey()?;
+        let proof = heartwood_storage::canonical_autoscale_lease_proof_bytes(
+            &self.platform,
+            self.lease_epoch,
+            self.action,
+            self.replica_node_id,
+            &self.standby_agent_url,
+            &self.replica_https_addr,
+            &self.replica_mesh_addr,
+            &replica_pk,
+            self.issued_at_ms,
+            self.expires_at_ms,
+        );
+        let mut valid_signers = 0usize;
+        for (vid, sig_hex) in &self.validator_signatures {
+            let Some(peer) = core_validators.iter().find(|p| p.node_id == *vid) else {
+                continue;
+            };
+            let s = sig_hex.trim();
+            if s.len() != 128 {
+                continue;
+            }
+            let mut sig_bytes = [0u8; 64];
+            let mut ok_hex = true;
+            for i in 0..64 {
+                match u8::from_str_radix(&s[i * 2..i * 2 + 2], 16) {
+                    Ok(b) => sig_bytes[i] = b,
+                    Err(_) => {
+                        ok_hex = false;
+                        break;
+                    }
+                }
+            }
+            if ok_hex && verify_node_proof_signature(&peer.ed25519_pubkey, &proof, &sig_bytes) {
+                valid_signers += 1;
+            }
+        }
+        let req_q = quorum_size.max(1);
+        if valid_signers < req_q {
+            return Err(format!(
+                "Insufficient Core Validator quorum signatures on AutoscaleLeaseCert: got {valid_signers}, require >= {req_q}"
+            ));
+        }
+        Ok(valid_signers)
+    }
+}
+
 fn derive_ed25519_seed(platform_secret: &[u8], node_id: u64) -> [u8; 32] {
     let key_hash = *blake3::hash(platform_secret).as_bytes();
     let mut hasher = blake3::Hasher::new_keyed(&key_hash);

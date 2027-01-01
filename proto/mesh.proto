@@ -19,6 +19,9 @@ service ClusterMeshService {
   rpc PutChunk (PutChunkRequest) returns (PutChunkResponse);
   rpc GetChunk (GetChunkRequest) returns (GetChunkResponse);
   rpc HasChunk (HasChunkRequest) returns (HasChunkResponse);
+
+  // Non-Voting Elastic Edge-Replica Write Forwarding Over SPIFFE mTLS
+  rpc ForwardClientWrite (ForwardClientWriteRequest) returns (ForwardClientWriteResponse);
 }
 
 message PeerNodeMsg {
@@ -136,4 +139,17 @@ message HasChunkRequest {
 
 message HasChunkResponse {
   bool exists = 1;
+}
+
+message ForwardClientWriteRequest {
+  bytes cmd_bincode = 1;
+  bool guaranteed_inclusion_only = 2;
+}
+
+message ForwardClientWriteResponse {
+  bool ok = 1;
+  bytes outcome_bincode = 2;
+  bytes inclusion_bincode = 3;
+  uint64 committed_lsn = 4;
+  string error_msg = 5;
 }

@@ -703,6 +703,9 @@ impl HwsRuntime {
             .and_then(|s| s.parse::<u64>().ok())
         {
             if min_lsn > 0 {
+                if min_lsn > self.db.applied_lsn() && self.bft.is_elastic_replica() {
+                    let _ = self.bft.sync_replica_to_quorum_head().await;
+                }
                 let _ = self.db.wait_for_lsn(min_lsn, Duration::from_secs(3)).await;
             }
         }
@@ -795,6 +798,9 @@ impl HwsRuntime {
             .and_then(|s| s.parse::<u64>().ok())
         {
             if min_lsn > 0 {
+                if min_lsn > self.db.applied_lsn() && self.bft.is_elastic_replica() {
+                    let _ = self.bft.sync_replica_to_quorum_head().await;
+                }
                 let _ = self.db.wait_for_lsn(min_lsn, Duration::from_secs(3)).await;
             }
         }
@@ -914,6 +920,9 @@ impl HwsRuntime {
             .or_else(|| query_params.get("min_lsn").and_then(|s| s.parse::<u64>().ok()))
             .unwrap_or(0);
         if min_lsn > 0 {
+            if min_lsn > self.db.applied_lsn() && self.bft.is_elastic_replica() {
+                let _ = self.bft.sync_replica_to_quorum_head().await;
+            }
             if let Err(e) = self
                 .db
                 .wait_for_lsn(min_lsn, Duration::from_secs(3))
@@ -1310,23 +1319,29 @@ impl HwsRuntime {
         ) {
             Ok(()) => Ok(()),
             Err(e) if e.starts_with("Unknown or revoked key_id") || e.ends_with("not found") => {
-                // If a client just registered or added a device key on Node A behind CloudFront and
-                // hits trailing Node B milliseconds later before wave gossip arrives, catch up to
-                // cluster quorum head LSN once and retry!
+                // If a client just registered or added a device key on Node/Replica A and
+                // hits trailing Node/Replica B milliseconds later before wave gossip arrives,
+                // catch up to cluster quorum head LSN once and retry!
+                if self.bft.is_elastic_replica() {
+                    let _ = self.bft.sync_replica_to_quorum_head().await;
+                }
                 if let Ok(head) = self.bft.ensure_linearizable_lsn().await {
                     if head > self.db.applied_lsn() {
+                        if self.bft.is_elastic_replica() {
+                            let _ = self.bft.sync_replica_to_quorum_head().await;
+                        }
                         let _ = self.db.wait_for_lsn(head, Duration::from_secs(2)).await;
-                        return self.verify_ingress_and_mark(
-                            pfs_session_id,
-                            endpoint_id,
-                            principal_id,
-                            key_id,
-                            nonce,
-                            timestamp_ms,
-                            req_bytes,
-                            sig_bytes,
-                        );
                     }
+                    return self.verify_ingress_and_mark(
+                        pfs_session_id,
+                        endpoint_id,
+                        principal_id,
+                        key_id,
+                        nonce,
+                        timestamp_ms,
+                        req_bytes,
+                        sig_bytes,
+                    );
                 }
                 Err(e)
             }
@@ -1371,6 +1386,9 @@ impl HwsRuntime {
             .or_else(|| query_params.get("min_lsn").and_then(|s| s.parse::<u64>().ok()))
             .unwrap_or(0);
         if min_lsn > 0 {
+            if min_lsn > self.db.applied_lsn() && self.bft.is_elastic_replica() {
+                let _ = self.bft.sync_replica_to_quorum_head().await;
+            }
             if let Err(e) = self.db.wait_for_lsn(min_lsn, Duration::from_secs(3)).await {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -1473,7 +1491,7 @@ impl HwsRuntime {
             }
 
             let mut watermark = (since_lsn, 0u32);
-            if resume_on_connect && since_lsn > 0 {
+            if resume_on_connect {
                 if !rt
                     .replay_stream_events_after(
                         &stream_def,

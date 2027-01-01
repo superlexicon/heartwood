@@ -20,8 +20,11 @@ pub use heartwood_wal::{
 pub type HybridDatabase = HeartwoodDatabase;
 pub type HybridDbError = HeartwoodDbError;
 pub use events::{
-    ChangeEvent, CmdOutcome, CmdPayload, HistoryArchiveSegment, RejectCode, SourceKind,
-    StateMachineCmd, ThreatEnforcementAction, ValidatorThreatObservation,
+    AutoscaleAction, AutoscaleLeaseRecord, AutoscalePolicyConfig, ChangeEvent, CmdOutcome,
+    CmdPayload, HistoryArchiveSegment, NodeLoadSample, PersistedAutoscaleState, RejectCode,
+    SourceKind, StandbyHostSpec, StateMachineCmd, ThreatEnforcementAction,
+    ValidatorThreatObservation, canonical_autoscale_lease_proof_bytes,
+    canonical_node_telemetry_proof_bytes,
 };
 
 #[cfg(test)]

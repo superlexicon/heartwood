@@ -1,0 +1,246 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 680" width="1200" height="680">
+  <defs>
+    <linearGradient id="bgStack" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#090D16"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="legacyHdr" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#450A0A"/>
+      <stop offset="100%" stop-color="#1E1B4B"/>
+    </linearGradient>
+    <linearGradient id="hwHdr" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#064E3B"/>
+      <stop offset="100%" stop-color="#0F3D3E"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="2" y="2" width="1196" height="676" rx="20" fill="url(#bgStack)" stroke="#1E293B" stroke-width="2"/>
+
+  <!-- Top Header -->
+  <text x="600" y="42" text-anchor="middle" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="24" font-weight="800">
+    THE GREAT INFRASTRUCTURE COLLAPSE: 16 FRAGILE SERVICES &#8594; 1 BINARY
+  </text>
+  <text x="600" y="66" text-anchor="middle" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="13.5">
+    Every box and arrow on the left is a separate config, credential, vendor bill, and cyber-attack seam eliminated by Heartwood.
+  </text>
+
+  <!-- ================= LEFT PANEL: 16-COMPONENT LEGACY MAZE ================= -->
+  <rect x="28" y="88" width="524" height="564" rx="16" fill="#0B1120" stroke="#7F1D1D" stroke-width="1.6"/>
+  <rect x="28" y="88" width="524" height="52" rx="16" fill="url(#legacyHdr)"/>
+  <text x="48" y="113" fill="#FCA5A5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="15" font-weight="800">
+    TYPICAL MODERN CLOUD STACK (16 LAYERS)
+  </text>
+  <text x="48" y="131" fill="#FECACA" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" opacity="0.85">
+    15+ Trust Seams · Bearer Tokens · God-Mode DB Passwords
+  </text>
+
+  <!-- Red dashed seam web behind boxes -->
+  <g stroke="#EF4444" stroke-width="1.2" stroke-dasharray="4 3" opacity="0.45">
+    <line x1="158" y1="190" x2="420" y2="190"/>
+    <line x1="158" y1="286" x2="420" y2="286"/>
+    <line x1="158" y1="382" x2="420" y2="382"/>
+    <line x1="158" y1="478" x2="420" y2="478"/>
+    <line x1="100" y1="190" x2="100" y2="520"/>
+    <line x1="226" y1="190" x2="226" y2="520"/>
+    <line x1="354" y1="190" x2="354" y2="520"/>
+    <line x1="480" y1="190" x2="480" y2="520"/>
+  </g>
+
+  <!-- 4x4 Grid of 16 Replaced Technologies (col widths 114, gap 12; x = 44, 170, 296, 422) -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif">
+    <!-- Row 1 (y=158): Edge & Network -->
+    <rect x="44" y="158" width="116" height="72" rx="9" fill="#171923" stroke="#991B1B" stroke-width="1.2"/>
+    <text x="102" y="182" text-anchor="middle" fill="#F87171" font-size="11.5" font-weight="700">1. CDN Edge</text>
+    <text x="102" y="200" text-anchor="middle" fill="#94A3B8" font-size="10">Terminates TLS</text>
+    <text x="102" y="215" text-anchor="middle" fill="#FCA5A5" font-size="9.5">Proxy sees PII</text>
+
+    <rect x="170" y="158" width="116" height="72" rx="9" fill="#171923" stroke="#991B1B" stroke-width="1.2"/>
+    <text x="228" y="182" text-anchor="middle" fill="#F87171" font-size="11.5" font-weight="700">2. Cloud WAF</text>
+    <text x="228" y="200" text-anchor="middle" fill="#94A3B8" font-size="10">Regex rules</text>
+    <text x="228" y="215" text-anchor="middle" fill="#FCA5A5" font-size="9.5">Blind to app auth</text>
+
+    <rect x="296" y="158" width="116" height="72" rx="9" fill="#171923" stroke="#991B1B" stroke-width="1.2"/>
+    <text x="354" y="182" text-anchor="middle" fill="#F87171" font-size="11.5" font-weight="700">3. Rev. Proxy</text>
+    <text x="354" y="200" text-anchor="middle" fill="#94A3B8" font-size="10">Nginx / Envoy</text>
+    <text x="354" y="215" text-anchor="middle" fill="#FCA5A5" font-size="9.5">Cleartext hop</text>
+
+    <rect x="422" y="158" width="116" height="72" rx="9" fill="#171923" stroke="#991B1B" stroke-width="1.2"/>
+    <text x="480" y="182" text-anchor="middle" fill="#F87171" font-size="11.5" font-weight="700">4. Load Balancer</text>
+    <text x="480" y="200" text-anchor="middle" fill="#94A3B8" font-size="10">ALB / HAProxy</text>
+    <text x="480" y="215" text-anchor="middle" fill="#FCA5A5" font-size="9.5">Stale health lag</text>
+
+    <!-- Row 2 (y=248): Compute, Mesh, VPN, Auth -->
+    <rect x="44" y="248" width="116" height="72" rx="9" fill="#171923" stroke="#991B1B" stroke-width="1.2"/>
+    <text x="102" y="272" text-anchor="middle" fill="#F87171" font-size="11.5" font-weight="700">5. K8s / Docker</text>
+    <text x="102" y="290" text-anchor="middle" fill="#94A3B8" font-size="10">YAML + CNI mesh</text>
+    <text x="102" y="305" text-anchor="middle" fill="#FCA5A5" font-size="9.5">Huge DevOps tax</text>
+
+    <rect x="170" y="248" width="116" height="72" rx="9" fill="#171923" stroke="#991B1B" stroke-width="1.2"/>
+    <text x="228" y="272" text-anchor="middle" fill="#F87171" font-size="11.5" font-weight="700">6. VPN / Bastion</text>
+    <text x="228" y="290" text-anchor="middle" fill="#94A3B8" font-size="10">Private admin net</text>
+    <text x="228" y="305" text-anchor="middle" fill="#FCA5A5" font-size="9.5">Lateral pivot risk</text>
+
+    <rect x="296" y="248" width="116" height="72" rx="9" fill="#171923" stroke="#991B1B" stroke-width="1.2"/>
+    <text x="354" y="272" text-anchor="middle" fill="#F87171" font-size="11.5" font-weight="700">7. Auth0 / SMS</text>
+    <text x="354" y="290" text-anchor="middle" fill="#94A3B8" font-size="10">JWT + OTP MFA</text>
+    <text x="354" y="305" text-anchor="middle" fill="#FCA5A5" font-size="9.5">Vishing / SIM-swap</text>
+
+    <rect x="422" y="248" width="116" height="72" rx="9" fill="#171923" stroke="#991B1B" stroke-width="1.2"/>
+    <text x="480" y="272" text-anchor="middle" fill="#F87171" font-size="11.5" font-weight="700">8. API Servers</text>
+    <text x="480" y="290" text-anchor="middle" fill="#94A3B8" font-size="10">Node / Go / ORM</text>
+    <text x="480" y="305" text-anchor="middle" fill="#FCA5A5" font-size="9.5">SQLi &amp; BOLA bugs</text>
+
+    <!-- Row 3 (y=338): Cache, SQL, NoSQL, Time-Series -->
+    <rect x="44" y="338" width="116" height="72" rx="9" fill="#171923" stroke="#991B1B" stroke-width="1.2"/>
+    <text x="102" y="362" text-anchor="middle" fill="#F87171" font-size="11.5" font-weight="700">9. Redis Cache</text>
+    <text x="102" y="380" text-anchor="middle" fill="#94A3B8" font-size="10">Sessions &amp; hot KV</text>
+    <text x="102" y="395" text-anchor="middle" fill="#FCA5A5" font-size="9.5">Cache split-brain</text>
+
+    <rect x="170" y="338" width="116" height="72" rx="9" fill="#171923" stroke="#991B1B" stroke-width="1.2"/>
+    <text x="228" y="362" text-anchor="middle" fill="#F87171" font-size="11.5" font-weight="700">10. SQL DBMS</text>
+    <text x="228" y="380" text-anchor="middle" fill="#94A3B8" font-size="10">Postgres / Galera</text>
+    <text x="228" y="395" text-anchor="middle" fill="#FCA5A5" font-size="9.5">Plaintext RAM</text>
+
+    <rect x="296" y="338" width="116" height="72" rx="9" fill="#171923" stroke="#991B1B" stroke-width="1.2"/>
+    <text x="354" y="362" text-anchor="middle" fill="#F87171" font-size="11.5" font-weight="700">11. NoSQL DBMS</text>
+    <text x="354" y="380" text-anchor="middle" fill="#94A3B8" font-size="10">Mongo / Elastic</text>
+    <text x="354" y="395" text-anchor="middle" fill="#FCA5A5" font-size="9.5">No ACID / leaks</text>
+
+    <rect x="422" y="338" width="116" height="72" rx="9" fill="#171923" stroke="#991B1B" stroke-width="1.2"/>
+    <text x="480" y="362" text-anchor="middle" fill="#F87171" font-size="11.5" font-weight="700">12. Time-Series</text>
+    <text x="480" y="380" text-anchor="middle" fill="#94A3B8" font-size="10">Influx / Timescale</text>
+    <text x="480" y="395" text-anchor="middle" fill="#FCA5A5" font-size="9.5">Dual-write drift</text>
+
+    <!-- Row 4 (y=428): Broker, Object Store, Backups, Migrations -->
+    <rect x="44" y="428" width="116" height="72" rx="9" fill="#171923" stroke="#991B1B" stroke-width="1.2"/>
+    <text x="102" y="452" text-anchor="middle" fill="#F87171" font-size="11.5" font-weight="700">13. Msg Broker</text>
+    <text x="102" y="470" text-anchor="middle" fill="#94A3B8" font-size="10">Kafka / RabbitMQ</text>
+    <text x="102" y="485" text-anchor="middle" fill="#FCA5A5" font-size="9.5">Dup fan-out auth</text>
+
+    <rect x="170" y="428" width="116" height="72" rx="9" fill="#171923" stroke="#991B1B" stroke-width="1.2"/>
+    <text x="228" y="452" text-anchor="middle" fill="#F87171" font-size="11.5" font-weight="700">14. Object Store</text>
+    <text x="228" y="470" text-anchor="middle" fill="#94A3B8" font-size="10">AWS S3 / MinIO</text>
+    <text x="228" y="485" text-anchor="middle" fill="#FCA5A5" font-size="9.5">Bucket policy leaks</text>
+
+    <rect x="296" y="428" width="116" height="72" rx="9" fill="#171923" stroke="#991B1B" stroke-width="1.2"/>
+    <text x="354" y="452" text-anchor="middle" fill="#F87171" font-size="11.5" font-weight="700">15. DB Backups</text>
+    <text x="354" y="470" text-anchor="middle" fill="#94A3B8" font-size="10">Nightly snapshots</text>
+    <text x="354" y="485" text-anchor="middle" fill="#FCA5A5" font-size="9.5">Hours of RPO/RTO</text>
+
+    <rect x="422" y="428" width="116" height="72" rx="9" fill="#171923" stroke="#991B1B" stroke-width="1.2"/>
+    <text x="480" y="452" text-anchor="middle" fill="#F87171" font-size="11.5" font-weight="700">16. Migrations</text>
+    <text x="480" y="470" text-anchor="middle" fill="#94A3B8" font-size="10">Flyway / CI jobs</text>
+    <text x="480" y="485" text-anchor="middle" fill="#FCA5A5" font-size="9.5">Blue/green races</text>
+  </g>
+
+  <!-- Legacy Bottom Warning Callout -->
+  <rect x="44" y="518" width="494" height="116" rx="10" fill="#2A0A10" stroke="#DC2626" stroke-width="1.2"/>
+  <text x="62" y="542" fill="#FCA5A5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="13" font-weight="700">
+    WHY THIS STACK KEPT GETTING BREACHED IN LATE 2026:
+  </text>
+  <text x="62" y="564" fill="#FECACA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="12">
+    &#8226; 1 leaked .env DB password, SQLi, or BOLA bug exposes 100% of customer rows.
+  </text>
+  <text x="62" y="584" fill="#FECACA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="12">
+    &#8226; 1 root-compromised DB host dumps all PII (server holds KMS decryption keys in RAM).
+  </text>
+  <text x="62" y="604" fill="#FECACA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="12">
+    &#8226; 1 cloud outage, leader election, or ransomware hit causes hours/days of downtime.
+  </text>
+  <text x="62" y="623" fill="#F87171" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">
+    RESULT: High Ops Team Burnout · Multi-Vendor Lock-In · Fragile Security
+  </text>
+
+  <!-- ================= CENTER CONVERGENCE ARROW ================= -->
+  <circle cx="600" cy="370" r="34" fill="#064E3B" stroke="#34D399" stroke-width="2"/>
+  <text x="600" y="366" text-anchor="middle" fill="#6EE7B7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="800">16 &#8594; 1</text>
+  <text x="600" y="383" text-anchor="middle" fill="#ECFDF5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="16" font-weight="800">&#10140;</text>
+
+  <!-- ================= RIGHT PANEL: HEARTWOOD SINGLE BINARY ================= -->
+  <rect x="648" y="88" width="524" height="564" rx="16" fill="#0B1320" stroke="#10B981" stroke-width="1.8"/>
+  <rect x="648" y="88" width="524" height="52" rx="16" fill="url(#hwHdr)"/>
+  <text x="668" y="113" fill="#6EE7B7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="15" font-weight="800">
+    HEARTWOOD (1 BINARY ON 5 BARE LINUX VMs)
+  </text>
+  <text x="668" y="131" fill="#D1FAE5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" opacity="0.9">
+    0 Bearer Tokens · 0 DB Passwords · 0 K8s · 0 VPN · 1 Port (443)
+  </text>
+
+  <!-- Client Core Box -->
+  <rect x="666" y="156" width="488" height="62" rx="10" fill="#111C2D" stroke="#38BDF8" stroke-width="1.3"/>
+  <text x="684" y="178" fill="#7DD3FC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="13" font-weight="700">
+    Client App: Flutter UI + Pure-Rust heartwood-client-core (6 Platforms)
+  </text>
+  <text x="684" y="196" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="10.4">
+    OS Hardware Keystore · Dual-Key Ed25519 · 64B-Padded @e2ee UDK · Pinned M-of-N Role Certs
+  </text>
+  <text x="684" y="211" fill="#38BDF8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">
+    macOS · iOS · Android · Linux · Windows (dart:ffi) · Web (WASM Worker)
+  </text>
+
+  <!-- PFS Direct Internet Connection Pill -->
+  <line x1="910" y1="218" x2="910" y2="256" stroke="#34D399" stroke-width="2"/>
+  <rect x="684" y="226" width="452" height="24" rx="12" fill="#064E3B" stroke="#10B981" stroke-width="1"/>
+  <text x="910" y="242" text-anchor="middle" fill="#A7F3D0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">
+    Direct E2E Application PFS (X25519 + ChaCha20-Poly1305) — No VPN
+  </text>
+
+  <!-- 5 Bare-VM Multi-Cloud Row -->
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" text-anchor="middle">
+    <rect x="666" y="258" width="90" height="28" rx="7" fill="#0F2922" stroke="#10B981" stroke-width="1.2"/>
+    <text x="711" y="276" fill="#6EE7B7">VM 1: AWS</text>
+
+    <rect x="765" y="258" width="90" height="28" rx="7" fill="#0F2922" stroke="#10B981" stroke-width="1.2"/>
+    <text x="810" y="276" fill="#6EE7B7">VM 2: GCP</text>
+
+    <rect x="865" y="258" width="90" height="28" rx="7" fill="#0F2922" stroke="#10B981" stroke-width="1.2"/>
+    <text x="910" y="276" fill="#6EE7B7">VM 3: Azure</text>
+
+    <rect x="965" y="258" width="90" height="28" rx="7" fill="#0F2922" stroke="#10B981" stroke-width="1.2"/>
+    <text x="1010" y="276" fill="#6EE7B7">VM 4: Hetzner</text>
+
+    <rect x="1064" y="258" width="90" height="28" rx="7" fill="#0F2922" stroke="#10B981" stroke-width="1.2"/>
+    <text x="1109" y="276" fill="#6EE7B7">VM 5: OCI</text>
+  </g>
+
+  <!-- Single Binary Outer Container -->
+  <rect x="666" y="296" width="488" height="246" rx="12" fill="#0F172A" stroke="#F59E0B" stroke-width="1.6"/>
+  <text x="910" y="317" text-anchor="middle" fill="#FBBF24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">
+    INSIDE EVERY HEARTWOOD SINGLE BINARY (ZERO EXTERNAL DAEMONS)
+  </text>
+
+  <!-- 5 Integrated Layers inside the single binary -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif">
+    <rect x="680" y="326" width="460" height="38" rx="7" fill="#162235" stroke="#1E3A5F" stroke-width="1"/>
+    <text x="694" y="343" fill="#34D399" font-size="12" font-weight="700">Preemptive L7 Threat Shield + BLAKE3 PoW + 64-Pkt Anti-Replay</text>
+    <text x="694" y="358" fill="#94A3B8" font-size="10.5">Replaces: Cloud WAF, Reverse Proxy, Rate-Limiter Redis</text>
+
+    <rect x="680" y="370" width="460" height="38" rx="7" fill="#162235" stroke="#1E3A5F" stroke-width="1"/>
+    <text x="694" y="387" fill="#34D399" font-size="12" font-weight="700">Declarative .hws API Runtime + Pass-Through Ed25519 + M-of-N RBAC</text>
+    <text x="694" y="402" fill="#94A3B8" font-size="10.5">Replaces: Node/Go APIs, ORM, Auth0/Twilio SMS, VPN, Migration Runners</text>
+
+    <rect x="680" y="414" width="460" height="38" rx="7" fill="#162235" stroke="#1E3A5F" stroke-width="1"/>
+    <text x="694" y="431" fill="#FBBF24" font-size="12" font-weight="700">All-Peer Mysticeti-BFT Causal DAG (Q = 4 of 5, f = 1, 0 ms Failover)</text>
+    <text x="694" y="446" fill="#94A3B8" font-size="10.5">Replaces: Kubernetes HA, Patroni/Galera Failover, Blue/Green Rollouts</text>
+
+    <rect x="680" y="458" width="460" height="38" rx="7" fill="#162235" stroke="#1E3A5F" stroke-width="1"/>
+    <text x="694" y="475" fill="#38BDF8" font-size="12" font-weight="700">CoW 8 KiB B+Trees (~1.5 &#181;s) + Algebraic LEDGER + NoSQL + timeseries</text>
+    <text x="694" y="490" fill="#94A3B8" font-size="10.5">Replaces: Redis Cache, PostgreSQL/Galera, MongoDB, InfluxDB/Timescale</text>
+
+    <rect x="680" y="502" width="460" height="34" rx="7" fill="#162235" stroke="#1E3A5F" stroke-width="1"/>
+    <text x="694" y="518" fill="#C4B5FD" font-size="12" font-weight="700">Durable-ACK SSE + &lt;=16 MiB BlobVault + 7-Yr WORM / AS-OF Rewind</text>
+    <text x="694" y="531" fill="#94A3B8" font-size="10.5">Replaces: RabbitMQ/Kafka, WebSockets, AWS S3, Debezium, Nightly Backups</text>
+  </g>
+
+  <!-- Right Bottom Outcome Box -->
+  <rect x="666" y="552" width="488" height="82" rx="10" fill="#062E24" stroke="#10B981" stroke-width="1.3"/>
+  <text x="684" y="575" fill="#6EE7B7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="13" font-weight="700">
+    ARCHITECTURAL OUTCOME:
+  </text>
+  <text x="684" y="595" fill="#ECFDF5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="11.5">
+    &#8226; Deploy 5 bare Linux VMs (systemd) behind DNS or any pass-through CDN.
+  </text>
+  <text x="684" y="614" fill="#ECFDF5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="11.5">
+    &#8226; 0 ms crash/Byzantine RTO · 0 RPO · Zero PII exposed even if 1 VM is rooted!
+  </text>
+</svg>

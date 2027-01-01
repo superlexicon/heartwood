@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use heartwood_btree::BlobManifestRef;
 use heartwood_sql::{QueryResultSet, SqlParams};
 use serde::{Deserialize, Serialize};
@@ -152,6 +154,180 @@ pub struct ValidatorThreatObservation {
     pub local_strikes: u64,
 }
 
+/// Coalesced validator-signed realtime load telemetry row persisted in `SPACE_NODE_TELEMETRY`
+/// (`_cluster_node_telemetry`) with automatic TTL retention pruning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeLoadSample {
+    pub node_id: u64,
+    pub is_elastic_replica: bool,
+    pub timestamp_ms: u64,
+    pub rps: u32,
+    pub active_sse_streams: u32,
+    pub pfs_handshakes_per_sec: u32,
+    pub inflight_requests: u32,
+    /// Composite node saturation score (`0..=100%`).
+    pub load_pct: u8,
+    pub bft_commit_p95_us: u64,
+    pub applied_lsn: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoscalePolicyConfig {
+    /// Immutable Core BFT Validator floor (default `5`; cluster NEVER scales below this floor).
+    pub min_core_validators: u32,
+    pub max_elastic_replicas: u32,
+    pub scale_up_threshold_pct: u8,
+    pub scale_down_threshold_pct: u8,
+    pub scale_up_sustain_ms: u64,
+    pub scale_down_cooldown_ms: u64,
+    pub sample_stale_ms: u64,
+    pub telemetry_retention_ms: u64,
+    pub lease_ttl_ms: u64,
+}
+
+impl Default for AutoscalePolicyConfig {
+    fn default() -> Self {
+        Self {
+            min_core_validators: 5,
+            max_elastic_replicas: 16,
+            scale_up_threshold_pct: 70,
+            scale_down_threshold_pct: 25,
+            scale_up_sustain_ms: 30_000,
+            scale_down_cooldown_ms: 300_000,
+            sample_stale_ms: 20_000,
+            telemetry_retention_ms: 24 * 3_600 * 1_000,
+            lease_ttl_ms: 15 * 60 * 1_000,
+        }
+    }
+}
+
+/// Pre-registered dormant standby host (`hwood standby-agent`) eligible to host a non-voting
+/// Elastic Edge-Replica upon receiving a `>= Q` (`4-of-5`) quorum-signed `AutoscaleLeaseCert`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StandbyHostSpec {
+    pub replica_node_id: u64,
+    pub standby_agent_url: String,
+    pub replica_https_addr: String,
+    pub replica_mesh_addr: String,
+    pub replica_ed25519_pubkey: [u8; 32],
+    pub failure_domain: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AutoscaleAction {
+    ActivateElasticReplica,
+    DrainAndWipeElasticReplica,
+}
+
+/// Replicated `Q`-of-`N` Core Validator quorum-signed lease certificate stored in `SPACE_AUTOSCALE_STATE`
+/// and delivered to `hwood standby-agent` (`POST /agent/v1/lease/apply`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoscaleLeaseRecord {
+    pub platform: String,
+    pub lease_epoch: u64,
+    pub action: AutoscaleAction,
+    pub replica_node_id: u64,
+    pub standby_agent_url: String,
+    pub replica_https_addr: String,
+    pub replica_mesh_addr: String,
+    pub replica_ed25519_pubkey: [u8; 32],
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+    /// `validator_node_id -> 64-byte Ed25519 signature` over `canonical_autoscale_lease_proof_bytes`.
+    pub validator_signatures: BTreeMap<u64, Vec<u8>>,
+}
+
+impl AutoscaleLeaseRecord {
+    pub fn canonical_proof_bytes(&self) -> Vec<u8> {
+        canonical_autoscale_lease_proof_bytes(
+            &self.platform,
+            self.lease_epoch,
+            self.action,
+            self.replica_node_id,
+            &self.standby_agent_url,
+            &self.replica_https_addr,
+            &self.replica_mesh_addr,
+            &self.replica_ed25519_pubkey,
+            self.issued_at_ms,
+            self.expires_at_ms,
+        )
+    }
+
+    pub fn is_quorum_certified(&self, quorum_size: usize) -> bool {
+        self.validator_signatures.len() >= quorum_size.max(1)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PersistedAutoscaleState {
+    pub enabled: bool,
+    pub platform: String,
+    pub policy: AutoscalePolicyConfig,
+    pub standby_hosts: Vec<StandbyHostSpec>,
+    pub desired_elastic_replicas: u32,
+    pub active_replica_ids: Vec<u64>,
+    pub draining_replica_ids: Vec<u64>,
+    pub last_trimmed_median_load_pct: u8,
+    pub high_load_since_ms: Option<u64>,
+    pub low_load_since_ms: Option<u64>,
+    pub last_scale_change_ms: u64,
+    pub next_lease_epoch: u64,
+    pub leases: BTreeMap<u64, AutoscaleLeaseRecord>,
+}
+
+pub fn canonical_node_telemetry_proof_bytes(sample: &NodeLoadSample) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(96);
+    buf.extend_from_slice(b"HW_NODE_TELEMETRY_V1\0");
+    buf.extend_from_slice(&sample.node_id.to_le_bytes());
+    buf.push(u8::from(sample.is_elastic_replica));
+    buf.extend_from_slice(&sample.timestamp_ms.to_le_bytes());
+    buf.extend_from_slice(&sample.rps.to_le_bytes());
+    buf.extend_from_slice(&sample.active_sse_streams.to_le_bytes());
+    buf.extend_from_slice(&sample.pfs_handshakes_per_sec.to_le_bytes());
+    buf.extend_from_slice(&sample.inflight_requests.to_le_bytes());
+    buf.push(sample.load_pct);
+    buf.extend_from_slice(&sample.bft_commit_p95_us.to_le_bytes());
+    buf.extend_from_slice(&sample.applied_lsn.to_le_bytes());
+    buf
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn canonical_autoscale_lease_proof_bytes(
+    platform: &str,
+    lease_epoch: u64,
+    action: AutoscaleAction,
+    replica_node_id: u64,
+    standby_agent_url: &str,
+    replica_https_addr: &str,
+    replica_mesh_addr: &str,
+    replica_ed25519_pubkey: &[u8; 32],
+    issued_at_ms: u64,
+    expires_at_ms: u64,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(256);
+    buf.extend_from_slice(b"HW_AUTOSCALE_LEASE_CERT_V1\0");
+    for s in [
+        platform,
+        standby_agent_url,
+        replica_https_addr,
+        replica_mesh_addr,
+    ] {
+        let b = s.as_bytes();
+        buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        buf.extend_from_slice(b);
+    }
+    buf.extend_from_slice(&lease_epoch.to_le_bytes());
+    buf.push(match action {
+        AutoscaleAction::ActivateElasticReplica => 1,
+        AutoscaleAction::DrainAndWipeElasticReplica => 2,
+    });
+    buf.extend_from_slice(&replica_node_id.to_le_bytes());
+    buf.extend_from_slice(replica_ed25519_pubkey);
+    buf.extend_from_slice(&issued_at_ms.to_le_bytes());
+    buf.extend_from_slice(&expires_at_ms.to_le_bytes());
+    buf
+}
+
 /// Deterministic command replicated through Mysticeti-BFT waves and applied sequentially.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StateMachineCmd {
@@ -284,6 +460,26 @@ pub enum CmdPayload {
         #[serde(default)]
         pfs_session_id: Option<String>,
     },
+    /// Registers or updates the cluster's elastic autoscaling policy and standby host pool.
+    ConfigureAutoscale {
+        platform: String,
+        policy: AutoscalePolicyConfig,
+        standby_hosts: Vec<StandbyHostSpec>,
+    },
+    /// Coalesced validator/replica-signed realtime load telemetry sample persisted in
+    /// `SPACE_NODE_TELEMETRY` (`_cluster_node_telemetry`) driving `(f + 1)` trimmed-median hysteresis.
+    ReportNodeTelemetry {
+        sample: NodeLoadSample,
+        node_sig: Vec<u8>,
+    },
+    /// Core Validator `Ed25519` endorsement signature assembling a `>= Q` (`4-of-5`) quorum-certified
+    /// `AutoscaleLeaseRecord` in `SPACE_AUTOSCALE_STATE`.
+    EndorseAutoscaleLease {
+        replica_node_id: u64,
+        lease_epoch: u64,
+        validator_node_id: u64,
+        validator_sig: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -363,6 +559,12 @@ pub enum CmdOutcome {
     SecurityThreatsUpdated {
         lsn: u64,
         active_threats: usize,
+    },
+    AutoscaleUpdated {
+        lsn: u64,
+        trimmed_median_load_pct: u8,
+        desired_elastic_replicas: u32,
+        active_replicas: usize,
     },
     Rejected {
         code: RejectCode,

@@ -18,6 +18,8 @@ pub const SPACE_ADMIN_ACCOUNTS: u32 = 12;
 pub const SPACE_E2EE_SCOPE_GRANTS: u32 = 13;
 pub const SPACE_DECRYPTION_AUDIT: u32 = 14;
 pub const SPACE_SECURITY_THREATS: u32 = 15;
+pub const SPACE_NODE_TELEMETRY: u32 = 16;
+pub const SPACE_AUTOSCALE_STATE: u32 = 17;
 pub const FIRST_USER_SPACE_ID: u32 = 100;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

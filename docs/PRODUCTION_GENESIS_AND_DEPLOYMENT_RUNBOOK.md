@@ -106,3 +106,31 @@ hwood init \
   hwood backup create --data-dir /var/lib/heartwood/node-1 --disk-key-hex <DEK> --out ./backup
   hwood backup verify --backup-dir ./backup
   ```
+
+---
+
+## 6. Quorum-Certified Elastic Autoscaling (`5`-Node Core Floor + Dormant `hwood standby-agent`)
+
+Heartwood scales out horizontally above its **immutable 5-node Core Validator floor** (`Nodes 1..=5`, $Q = 4, f = 1$) without placing a single cloud-provider control-plane API key (`AWS_SECRET_ACCESS_KEY`, GCP service accounts, Kubernetes tokens) on any validator:
+
+1. **Persisted Realtime Load Telemetry (`SPACE_NODE_TELEMETRY`) & Byzantine-Safe `(f + 1)` Trimmed-Median Hysteresis:**
+   - Every node records live `rps`, `active_sse_streams`, `pfs_handshakes_per_sec`, `inflight_requests`, and `load_pct` into `SPACE_NODE_TELEMETRY` (auto-pruned by TTL and a hard `2,048`-row cap).
+   - Core Validators evaluate the `(f + 1)` **trimmed median** (dropping top `f` and bottom `f` outliers across `>= 2f + 1` Core Validators), so `1` compromised validator spoofing `100%` load cannot trigger a fake billing-DoS scale-up and spoofing `0%` load cannot block a real scale-up.
+2. **Zero-Secret Dormant Standby Hosts (`hwood standby-agent`):**
+   - Pre-provisioned standby Linux VMs run `hwood standby-agent` (`systemd` service, `< 5 MB` idle RAM, **zero customer data, zero Root CA private keys, zero disk DEKs at rest**):
+     ```bash
+     hwood standby-agent \
+       --listen 0.0.0.0:19440 \
+       --genesis /etc/heartwood/cluster_genesis.json \
+       --ca-cert-pem /etc/heartwood/ca.pem \
+       --node-cert-pem /etc/heartwood/node_101.crt \
+       --node-key-pem /etc/heartwood/node_101.key \
+       --ed25519-key-file /etc/heartwood/node_101_ed25519.key \
+       --work-dir /var/lib/heartwood/standby-work
+     ```
+   - `hwood standby-agent` wakes a non-voting `NodeRole::ElasticReplica` (using an ephemeral `mlock` RAM-only 32-byte DEK) **only** upon verifying an `AutoscaleLeaseCert` signed by `>= Q` (`4` of `5`) distinct Core Validators with a strictly increasing `lease_epoch`.
+   - Awakened Elastic Edge-Replicas stream `(f + 1)`-verified CoW MVCC snapshots and committed DAG waves, serve local `~1.5 µs` `.hws` reads, TLS 1.3 + `X25519` PFS handshakes, `BLAKE3` PoW DDoS filtering, encrypted `SSE` streams, and `/blobs` downloads directly, and forward pre-verified client-signed mutations over SPIFFE mTLS (`ForwardClientWrite`) into the 5-node BFT core.
+3. **Graceful Drain to the 5-Node Floor & Zero-Overwrite Disk Wipe:**
+   - When load drops below `scale_down_threshold_pct` past `scale_down_cooldown_ms`, a `4-of-5` `DrainAndWipeElasticReplica` lease drains active requests/SSE streams (clients reconnect seamlessly via `_stream_acks` with `RPO = 0, RTO = 0`), volatile-wipes the RAM DEK, overwrites every scratch file with zeros (`sync_all`), and unlinks the directory—while **never** scaling below the `5`-node Core Validator floor.
+   - Inspect live telemetry & lease state via signed `GET /admin/v1/autoscale/status` (`ops:metrics`), and let `heartwood-client-core` (`"refresh_cluster_endpoints"` / `GET /auth/v1/cluster/endpoints`) verify `4-of-5` `AutoscaleLeaseCert`s offline to balance traffic across `5 + K` nodes.
+

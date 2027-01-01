@@ -1,5 +1,9 @@
 # Heartwood: Why Existing Security Architectures Failed in Late 2026—and How Vertically Integrated BFT Proves Immunity
 
+<p align="center">
+  <img src="assets/security-onion-defense.svg" alt="All-or-Nothing Security: 6 Concentric Rings of Host-Compromise Immunity" width="100%"/>
+</p>
+
 **Document Version:** `v0.3.0` (January 1, 2027)  
 **Repository Root:** [Cargo.toml](../Cargo.toml)
 
@@ -42,7 +46,115 @@ Modern cloud architectures assemble 6–8 separate infrastructure products and a
 
 ## 3. Heartwood's Vertically Integrated & Horizontally Distributed Architecture
 
-Heartwood collapses the entire backend infrastructure stack—**WAF/Edge Shield, PFS Wire Transport, Declarative `.hws` API Server, Self-Custodial PKI Auth, Realtime Durable-ACK SSE Broker, Quorum `16 MiB` Encrypted `BlobVault`, Algebraic `LEDGER` / Time-Series SQL Engine, 7-Year WORM Archiver, and `Mysticeti-BFT` Consensus**—into a single 100% pure-Rust binary replicated across `5+` independent cloud/host failure domains, paired with a shared pure-Rust client cryptography core (`crates/heartwood-client-core`) for macOS, iOS, Android, Linux, Windows, and Web.
+Heartwood collapses an entire **12-service enterprise cloud stack**—**WAF/Edge Shield, API Gateway, OAuth/SMS Identity Provider, Application Microservices, In-Memory Cache, Message Broker / WebSocket Tier, Primary Relational DBMS, Time-Series DB, CDC Audit Pipeline, Object Storage, Server KMS/Vault, and Backup/DR Orchestration**—into **one 100% pure-Rust binary** replicated across `5+` independent cloud providers, paired with one shared pure-Rust client cryptography core (`crates/heartwood-client-core`) across macOS, iOS, Android, Linux, Windows, and Web.
+
+### Graphical Stack Comparison: 12-Service Legacy Stack vs. Single Heartwood Binary
+
+```mermaid
+flowchart LR
+    subgraph Legacy["Typical 12-Service Cloud Stack (11+ Trust & Credential Seams)"]
+        direction TB
+        L1["1. Cloud WAF / CDN (Terminates TLS -> Cleartext HTTP to Origin)"]
+        L2["2. API Gateway: Kong / APIM / Nginx (Static Keys & Local Rate Limits)"]
+        L3["3. Auth0 / Entra ID + Twilio SMS (Bearer JWTs & SIM-Swappable OTP)"]
+        L4["4. Node / Go / Python API Tier (Imperative RBAC, ORM & God-Mode DB Creds)"]
+        L5["5. Redis / ElastiCache (Sessions & Hot Cache -> Cache/DB Split-Brain)"]
+        L6["6. Kafka / RabbitMQ + WS Tier (Async Fan-Out & Duplicate Auth Rules)"]
+        L7["7. Postgres / Galera Cluster (Mutable Balances, Plaintext RAM, Crash-Only CFT)"]
+        L8["8. Timescale / InfluxDB (Separate Telemetry Cluster)"]
+        L9["9. Debezium CDC + Elastic (Mutable Audit Logs)"]
+        L10["10. AWS S3 / MinIO (KYC Docs -> Bucket Policy Drift)"]
+        L11["11. Cloud KMS / Vault (Server-Held Keys -> Root Dump Reads All PII)"]
+        L12["12. Nightly Snapshots / DR (RPO: Hours | RTO: Hours to Days)"]
+
+        L1 -->|"Seam 1: Proxy Snooping"| L2
+        L2 -->|"Seam 2: Forged / Stolen JWT"| L3
+        L2 -->|"Seam 3: Route Drift"| L4
+        L3 -->|"Seam 4: OIDC Secret Leak"| L4
+        L4 -->|"Seam 5: Stale Session"| L5
+        L4 -->|"Seam 6: Unverified Event"| L6
+        L4 -->|"Seam 7: SQLi / BOLA / .env DB Password"| L7
+        L4 -->|"Seam 8: Dual-Write Drift"| L8
+        L7 -->|"Seam 9: Log Tampering"| L9
+        L4 -->|"Seam 10: Unsigned Upload DoS"| L10
+        L11 -->|"Seam 11: Host RAM Key Extraction"| L7
+        L7 -->|"Ransomware Blast Radius"| L12
+    end
+
+    subgraph HW["Heartwood Single-Binary Stack (0 Bearer/DB Seams, 5 Independent Clouds)"]
+        direction TB
+        HC["Client Device: Flutter UI + Pure-Rust heartwood-client-core (Hardware Keystore + mlock Dual-Key Ed25519 + 64B-Padded @e2ee UDK + Offline M-of-N Role Pinning)"]
+        HE["Untrusted Anycast / CloudFront Pass-Through (End-to-End Application PFS: Ephemeral X25519 + ChaCha20-Poly1305 + x-hw-pfs-session)"]
+        subgraph Node["Single Pure-Rust heartwood Binary x 5 Providers (AWS | GCP | Azure | Hetzner | OCI)"]
+            direction TB
+            H1["Integrated Edge: Replicated L7 Threat Shield + BLAKE3 PoW PenaltyBox + 64-Pkt Sliding Anti-Replay"]
+            H2["Integrated API & Auth: Compiled .hws Schema + Pass-Through Ed25519 Verifier + M-of-N / Velocity-Capped RBAC"]
+            H3["Integrated BFT Consensus: All-Peer Mysticeti-BFT Causal DAG (Q = 4 of 5, f = 1, 0 ms RTO, 0 RPO)"]
+            H4["Integrated Engine: Wait-Free CoW 8 KiB B+Trees (~1.5 us) + Algebraic LEDGER(MIN 0) + Native timeseries + Durable-ACK SSE"]
+            H5["Integrated Vault & WORM: <= 16 MiB Auth/Quota BlobVault + Per-Node Isolated DEKs + 7-Yr WORM + AS OF LSN Rollback"]
+            H1 --> H2 --> H3 --> H4 --> H5
+        end
+        HC -->|"Ciphertext + Ed25519 Sig Only"| HE --> H1
+    end
+```
+
+```text
+TYPICAL MULTI-LAYERED ENTERPRISE STACK (12 Services, 11+ Credential Seams, 1 Cloud)
+===================================================================================
+ [Client Browser/App] ──(Bearer JWT / Cookie)──► [1. CDN / WAF (TLS Terminated)]
+       │                                                    │ (Cleartext Origin HTTP)
+ (SMS/Email OTP)                                            ▼
+       ▼                                         [2. API Gateway (Kong / APIM)]
+ [3. Auth0 / Entra / Twilio] ◄──(OIDC Secrets)──►           │
+                                                            ▼
+              ┌────────────────────────────── [4. Node / Go / Python Microservices] ──────────────────────────────┐
+              │ (Session Token)               │ (God-Mode DB Password)      │ (Broker Creds)        │ (IAM Keys)  │
+              ▼                               ▼                             ▼                       ▼             ▼
+     [5. Redis Cache]              [7. Postgres / Galera]         [6. Kafka / RabbitMQ]     [10. S3 / MinIO]  [8. InfluxDB]
+   (Rate-Limits/Cache)            (Plaintext RAM + Mutable $)       + [WebSocket Tier]       (KYC Uploads)    (Time-Series)
+                                      │                 │
+                            (Server KMS Key)     (CDC Connector)
+                                      ▼                 ▼
+                            [11. KMS / Vault]   [9. Debezium + Elastic] ──► [12. Nightly Backups (RPO/RTO: Hours–Days)]
+
+
+HEARTWOOD VERTICALLY INTEGRATED & HORIZONTALLY DISTRIBUTED STACK (1 Binary, 0 Bearer/DB Seams, 5 Clouds)
+========================================================================================================
+ [Client: Flutter UI + Pure-Rust heartwood-client-core (macOS / iOS / Android / Linux / Windows / Web)]
+   • OS Hardware Keystore + mlock Dual-Key Ed25519 + 64B-Padded @e2ee UDK + Offline M-of-N Role-Cert Pinning
+                                              │
+                 (End-to-End PFS: X25519 + ChaCha20-Poly1305 + x-hw-pfs-session)
+                 (Untrusted CloudFront / L7 Load Balancer Sees ONLY Ciphertext)
+                                              │
+         ┌──────────────────┬─────────────────┼─────────────────┬──────────────────┐
+         ▼                  ▼                 ▼                 ▼                  ▼
+   [Node 1: AWS]      [Node 2: GCP]    [Node 3: Azure]   [Node 4: Hetzner]   [Node 5: OCI]
+   ┌──────────────────────────────────────────────────────────────────────────────────────┐
+   │                   IDENTICAL SINGLE PURE-RUST `heartwood` BINARY                      │
+   │  • Edge WAF & Anti-Replay : Replicated L7 Threat Shield + BLAKE3 PoW + 64-Pkt Window │
+   │  • API & PKI Auth         : Compiled .hws Routes + Pass-Through Ed25519 + M-of-N     │
+   │  • BFT Consensus          : All-Peer Mysticeti-BFT DAG (Q=4/5, f=1, 0ms Failover)    │
+   │  • Unified Storage Engine : CoW 8KiB B+Trees (~1.5us) + LEDGER + timeseries + SSE    │
+   │  • Blobs, WORM & Recovery : <=16MiB Auth BlobVault + Isolated DEKs + 7-Yr WORM/AS-OF │
+   └──────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+### Layer-by-Layer Infrastructure Consolidation Matrix
+
+| Legacy Stack Layer | Typical External Products Replaced | Security Seam / Operational Tax in Legacy Stack | How Heartwood Replaces It Natively Inside One Binary |
+| :--- | :--- | :--- | :--- |
+| **1. Edge WAF & DDoS Mitigation** | Cloudflare WAF, AWS WAF, Envoy | Terminates TLS at edge (exposing cleartext to proxy); per-pop rules fail to share validator-verified cryptographic tamper intelligence. | **Preemptive Cross-Node L7 Threat Shield (`SPACE_SECURITY_THREATS`):** Replicates validator-signed AEAD/auth strikes across all 5 nodes into a CGNAT-safe `BLAKE3` PoW `PenaltyBox` and `>= f + 1` `HardDrop`. |
+| **2. API Gateway & TLS Proxy** | Kong, Azure APIM, Nginx Ingress | Management-plane CVEs (`CVE-2026-139934`) leak global API keys; routing rules drift from backend service permissions. | **Unified Single-Port `tokio-rustls` + Application PFS Envelope:** Every route (user, `1`-of-Admin, `M`-of-`N` Superadmin) shares one hardened HTTPS port wrapped in 15-minute volatile RAM `X25519` PFS tickets. |
+| **3. Identity, Auth & MFA** | Auth0, Microsoft Entra, Cognito, Twilio SMS, SendGrid | Infostealers hijack bearer JWTs/cookies; vishing and SIM-swaps hijack SMS/email account recovery. | **Self-Custodial Dual-Key `Ed25519` PKI (`device` + `recovery`):** Zero bearer tokens, zero passwords, zero SMS/email dependencies; every call is signed and bound to `x-hw-pfs-session`. |
+| **4. Application API & ORM Tier** | Node.js / Go / Python servers, Prisma / TypeORM / Hibernate | Imperative `if`-check BOLA bugs, mass assignment, SQL injection, and static `.env` "God-mode" DB connection strings. | **Declarative `.hws` Compiler & Pass-Through `Ed25519` Execution:** One `.hws` file compiles SQL DDL, strict validators, redacted projections, and signed endpoints verified independently on all `5+` BFT nodes. |
+| **5. In-Memory Cache & Rate Limiter** | Redis, AWS ElastiCache, Memcached | Cache-invalidation split-brain; unencrypted PII cached in RAM; extra network hop and credentials. | **Wait-Free CoW MVCC `8 KiB` RAM Snapshots (`~1.5 µs`) + Built-In Token/Nonce Caches:** Point lookups read immutable in-process `Arc<SnapshotView>` pages directly with zero locks and zero cache drift. |
+| **6. Realtime Push & Message Broker** | RabbitMQ, Apache Kafka, Pusher, Socket.IO WebSocket servers | Separate broker cluster to scale; backend fan-out code duplicates DB row-visibility logic and drops unacknowledged events. | **Native Encrypted HTTP/2 `SSE` Broker with Durable Proof-of-Delivery (`_stream_acks`):** Compiled `.hws` `stream` clauses enforce `@principal.id` isolation at the DB engine and auto-resume unacked events on reconnect. |
+| **7. Primary Transactional DBMS** | PostgreSQL + Patroni, MariaDB Galera, CockroachDB | Blind `SET balance = x` race conditions; Raft/Galera (`CFT`) halts or trusts poisoned writes if 1 node is root-compromised. | **All-Peer `Mysticeti-BFT` SQL Engine + Algebraic `LEDGER(MIN 0)`:** Tolerates `f = 1` active Byzantine/compromised host with `0 ms` leader-election stall and compile-time-enforced commutative `CREDIT`/`DEBIT`. |
+| **8. Time-Series Database** | TimescaleDB, InfluxDB, ClickHouse | Dual-write inconsistency between OLTP transactions and activity/telemetry tables. | **Native `.hws` `timeseries` Tables with Automatic Partition Retention:** Atomic commits write both `LEDGER` mutations and `timeseries` telemetry inside the same BFT transaction wave. |
+| **9. CDC & Compliance Audit Store** | Debezium, Kafka Connect, Elasticsearch | Asynchronous lag; attackers with DB/admin credentials truncate or alter audit logs (`pax-info` cleartext Elastic leaks). | **Unified `WITH HISTORY` (`<table>_history`) + 7-Year WORM Archiver:** Every mutation atomically writes reversible deltas into normalized history B+Trees that compact into WORM-locked encrypted quorum chunks. |
+| **10. Document & Media Object Store** | AWS S3, GCS, MinIO + Presigned Upload Lambdas | Public bucket misconfigurations, unauthenticated upload disk-exhaustion DoS, and orphaned multi-part files. | **Native `<= 16 MiB` `Ed25519`-Authenticated Quorum `BlobVault`:** Sized for encrypted KYC documents/selfies with owner-bound chunked uploads, per-actor byte/session quotas, and per-node isolated `.chk` DEKs. |
+| **11. KMS & Field Encryption** | AWS KMS, HashiCorp Vault, DBMS TDE | Server holds decryption keys in memory—root compromise or SQL injection dumps decrypted PII in bulk. | **Client-Side `64B`-Padded `@e2ee` + `M`-of-`N` Pinned Role Escrow + `mlock`:** Zero user/admin private keys exist on validators; `1`-of-Admin scoped decryption runs client-side with a consensus velocity circuit breaker. |
+| **12. Backup, DR & Incident Rollback** | Veeam, AWS Backup, Blue/Green Failover Scripts | Restoring from backups takes hours/days (`RTO`) and loses recent legitimate transactions (`RPO`), destroying post-incident forensics. | **Zero-RPO/Zero-RTO Active-Active Quorum + Live `M`-of-`N` Compensating `RollbackCert` & `AS OF LSN` Export:** Instant deterministic rewind to `target_lsn` while preserving 100% of WORM audit history. |
 
 ### Defense-in-Depth Under Active Host Root Compromise (`f = 1`)
 

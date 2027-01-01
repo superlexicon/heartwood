@@ -1,10 +1,11 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use heartwood_storage::SnapshotChunkManifest;
+use heartwood_storage::{CmdOutcome, SnapshotChunkManifest, StateMachineCmd};
 use serde::{Deserialize, Serialize};
 
 use crate::dag_wal::{ConsensusError, DagVertex, PeerNode, VertexId};
+use crate::node::InclusionReceipt;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -51,6 +52,17 @@ pub struct JoinClusterBundle {
     pub members: Vec<PeerNode>,
     pub committed_wave_lsn: u64,
     pub snapshot_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ForwardedWriteResult {
+    Executed {
+        outcome: CmdOutcome,
+        committed_lsn: u64,
+    },
+    Included {
+        receipt: InclusionReceipt,
+    },
 }
 
 /// Abstract all-peer DAG gossip & catch-up transport implemented by `heartwood-mesh` over mTLS gRPC
@@ -121,4 +133,17 @@ pub trait DagTransport: Send + Sync + 'static {
         space_id: u32,
         chunk_idx: u32,
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ConsensusError>>;
+
+    fn forward_client_write<'a>(
+        &'a self,
+        _peer: &'a PeerNode,
+        _cmd: StateMachineCmd,
+        _guaranteed_inclusion_only: bool,
+    ) -> BoxFuture<'a, Result<ForwardedWriteResult, ConsensusError>> {
+        Box::pin(async {
+            Err(ConsensusError::Transport(
+                "ForwardClientWrite not implemented on this transport".into(),
+            ))
+        })
+    }
 }

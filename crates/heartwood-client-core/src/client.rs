@@ -150,6 +150,23 @@ impl HeartwoodClientCore {
                 }))
             }
 
+            // 1b. Offline 4-of-5 Quorum-Verified Elastic Endpoint Discovery
+            "refresh_cluster_endpoints" => {
+                let cluster = self.get_cluster(req_u64(req, "cluster_handle")?)?;
+                let resp = cluster
+                    .request_json(Method::GET, "/auth/v1/cluster/endpoints", None, &[], None)
+                    .await?;
+                let active_endpoints = cluster.sync_verified_elastic_endpoints(&resp)?;
+                let core_count = cluster.endpoints.len();
+                let elastic_count = active_endpoints.len().saturating_sub(core_count);
+                Ok(serde_json::json!({
+                    "core_endpoint_count": core_count,
+                    "elastic_endpoint_count": elastic_count,
+                    "active_endpoints": active_endpoints,
+                    "draining_replica_ids": resp.get("draining_replica_ids").cloned().unwrap_or(serde_json::json!([])),
+                }))
+            }
+
             // 2. Self-Custodial Dual-Key Registration + Role-Escrowed & Bare @e2ee
             "register_account" => {
                 let cluster = self.get_cluster(req_u64(req, "cluster_handle")?)?;

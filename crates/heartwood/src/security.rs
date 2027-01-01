@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::Json;
@@ -191,6 +191,11 @@ pub struct HttpSecurityState {
     promote_notify: Arc<Notify>,
     pow_secret: [u8; 32],
     pow_difficulty_bits: Arc<AtomicU8>,
+    window_requests: Arc<AtomicU64>,
+    window_pfs_handshakes: Arc<AtomicU64>,
+    inflight_requests: Arc<AtomicU64>,
+    active_sse_streams: Arc<AtomicU64>,
+    synthetic_load_override: Arc<RwLock<Option<u8>>>,
 }
 
 impl HttpSecurityState {
@@ -230,7 +235,25 @@ impl HttpSecurityState {
             promote_notify: Arc::new(Notify::new()),
             pow_secret,
             pow_difficulty_bits: Arc::new(AtomicU8::new(pow_difficulty_bits.clamp(8, 24))),
+            window_requests: Arc::new(AtomicU64::new(0)),
+            window_pfs_handshakes: Arc::new(AtomicU64::new(0)),
+            inflight_requests: Arc::new(AtomicU64::new(0)),
+            active_sse_streams: Arc::new(AtomicU64::new(0)),
+            synthetic_load_override: Arc::new(RwLock::new(None)),
         }
+    }
+
+    pub fn set_synthetic_load_override(&self, pct: Option<u8>) {
+        *self.synthetic_load_override.write() = pct.map(|v| v.min(100));
+    }
+
+    pub fn sample_and_reset_telemetry_window(&self) -> (u64, u64, u32, u32, Option<u8>) {
+        let reqs = self.window_requests.swap(0, Ordering::Relaxed);
+        let hs = self.window_pfs_handshakes.swap(0, Ordering::Relaxed);
+        let inf = self.inflight_requests.load(Ordering::Relaxed) as u32;
+        let sse = self.active_sse_streams.load(Ordering::Relaxed) as u32;
+        let ov = *self.synthetic_load_override.read();
+        (reqs, hs, inf, sse, ov)
     }
 
     pub fn sync_replicated_threats(&self, active: Vec<SecurityThreatRecord>) {
@@ -795,6 +818,37 @@ impl RollbackCertVerifier for BftRollbackCertVerifier {
     fn sync_active_security_threats(&self, active_threats: Vec<SecurityThreatRecord>) {
         self.sec_state.sync_replicated_threats(active_threats);
     }
+
+    fn verify_node_autoscale_signature(
+        &self,
+        signer_node_id: u64,
+        expected_elastic_pubkey: Option<[u8; 32]>,
+        proof_bytes: &[u8],
+        sig: &[u8],
+    ) -> Result<(usize, usize, usize), String> {
+        let expected_pk = match expected_elastic_pubkey {
+            Some(pk) => pk,
+            None => {
+                let healthy = self.bft.active_healthy_member_nodes();
+                healthy
+                    .iter()
+                    .find(|m| m.node_id == signer_node_id)
+                    .map(|m| m.ed25519_pubkey)
+                    .ok_or_else(|| {
+                        format!("Node {signer_node_id} is not an active healthy Core Validator")
+                    })?
+            }
+        };
+        let dig = *blake3::hash(proof_bytes).as_bytes();
+        let mut signed_msg = Vec::with_capacity(BFT_NODE_SIGN_DOMAIN.len() + 32);
+        signed_msg.extend_from_slice(BFT_NODE_SIGN_DOMAIN);
+        signed_msg.extend_from_slice(&dig);
+        Ed25519Verifier::new(&ED25519, &expected_pk)
+            .verify(&signed_msg, sig)
+            .map_err(|_| format!("Forged autoscale Ed25519 signature from node {signer_node_id}"))?;
+        let st = self.bft.status();
+        Ok((st.max_byzantine_faults, st.quorum_size, st.members.len()))
+    }
 }
 
 pub fn extract_pfs_session_bind(headers: &HeaderMap) -> Option<String> {
@@ -1091,6 +1145,27 @@ pub async fn security_headers_cors_and_ratelimit(
             }
         }
     }
+
+    let is_handshake_path = req.uri().path() == "/auth/v1/pki/handshake";
+    let is_sse_path = req.uri().path().starts_with("/realtime/");
+    sec.window_requests.fetch_add(1, Ordering::Relaxed);
+    if is_handshake_path {
+        sec.window_pfs_handshakes.fetch_add(1, Ordering::Relaxed);
+    }
+    struct InflightGuard(Arc<AtomicU64>);
+    impl Drop for InflightGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    sec.inflight_requests.fetch_add(1, Ordering::Relaxed);
+    let _inflight_guard = InflightGuard(Arc::clone(&sec.inflight_requests));
+    let _sse_guard = if is_sse_path {
+        sec.active_sse_streams.fetch_add(1, Ordering::Relaxed);
+        Some(InflightGuard(Arc::clone(&sec.active_sse_streams)))
+    } else {
+        None
+    };
 
     let mut resp = next.run(req).await;
     if resp.extensions().get::<PfsAeadTamperStrike>().is_some() {

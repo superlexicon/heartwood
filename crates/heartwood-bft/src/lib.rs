@@ -6,29 +6,30 @@ pub mod node;
 pub mod transport;
 
 pub use dag_wal::{
-    ADMIN_ACCOUNT_POP_DOMAIN_BFT, AccountFreezeCert, CertifiedSuperadminSpec, ConsensusError,
-    DagPersistentMeta, DagVertex, DagWalStore, DestructiveDdlCert, EquivocationProof,
-    GovernanceAuthority, GovernanceEvent, KeyResetCert, MULTISIG_APPROVALS_MAGIC,
-    NodeSigningIdentity, PeerNode, QuorumPolicy, RevokeAdminAccountCert, RollbackCert,
-    RollbackMultisigPolicy, RotateNodeDekCert, RotateSuperadminsCert, RuntimePolicyCert,
-    UpsertAdminAccountCert, UpsertAdminRoleCert, VertexId, canonical_account_freeze_bytes,
-    canonical_admin_account_pop_bytes, canonical_destructive_ddl_bytes,
-    canonical_key_reset_cert_bytes, canonical_revoke_admin_account_bytes,
-    canonical_rollback_cert_bytes, canonical_rotate_dek_bytes, canonical_rotate_superadmins_bytes,
+    ADMIN_ACCOUNT_POP_DOMAIN_BFT, AccountFreezeCert, AutoscaleLeaseCert, CertifiedSuperadminSpec,
+    ConsensusError, DagPersistentMeta, DagVertex, DagWalStore, DestructiveDdlCert,
+    EquivocationProof, GovernanceAuthority, GovernanceEvent, KeyResetCert,
+    MULTISIG_APPROVALS_MAGIC, NodeSigningIdentity, PeerNode, QuorumPolicy,
+    RevokeAdminAccountCert, RollbackCert, RollbackMultisigPolicy, RotateNodeDekCert,
+    RotateSuperadminsCert, RuntimePolicyCert, UpsertAdminAccountCert, UpsertAdminRoleCert,
+    VertexId, canonical_account_freeze_bytes, canonical_admin_account_pop_bytes,
+    canonical_destructive_ddl_bytes, canonical_key_reset_cert_bytes,
+    canonical_revoke_admin_account_bytes, canonical_rollback_cert_bytes,
+    canonical_rotate_dek_bytes, canonical_rotate_superadmins_bytes,
     canonical_runtime_policy_bytes, canonical_upsert_admin_account_bytes,
     canonical_upsert_admin_role_bytes, compute_vertex_digest, decode_multisig_approvals,
     encode_multisig_approvals, validate_multi_provider_diversity, verify_account_freeze_cert,
     verify_account_freeze_cert_ext, verify_destructive_ddl_cert, verify_key_reset_cert,
-    verify_multisig_bytes, verify_revoke_admin_account_cert, verify_rollback_cert,
-    verify_rotate_dek_cert, verify_rotate_superadmins_cert, verify_runtime_policy_cert,
-    verify_upsert_admin_account_cert, verify_upsert_admin_role_cert,
+    verify_multisig_bytes, verify_node_proof_signature, verify_revoke_admin_account_cert,
+    verify_rollback_cert, verify_rotate_dek_cert, verify_rotate_superadmins_cert,
+    verify_runtime_policy_cert, verify_upsert_admin_account_cert, verify_upsert_admin_role_cert,
 };
 pub use hlc::HlcClock;
 pub use node::{
-    AckMode, ClusterStatusSnapshot, InclusionReceipt, MysticetiConfig, MysticetiNode,
+    AckMode, ClusterStatusSnapshot, InclusionReceipt, MysticetiConfig, MysticetiNode, NodeRole,
 };
 pub use transport::{
-    BoxFuture, BroadcastAck, DagTransport, JoinClusterBundle, PeerHeadStatus,
+    BoxFuture, BroadcastAck, DagTransport, ForwardedWriteResult, JoinClusterBundle, PeerHeadStatus,
     StateSnapshotDescriptor,
 };
 

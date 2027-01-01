@@ -4,10 +4,12 @@ use std::time::Duration;
 
 use dashmap::DashMap;
 use heartwood_bft::{
-    BoxFuture, BroadcastAck, ConsensusError, DagTransport, DagVertex, JoinClusterBundle,
-    MysticetiNode, PeerHeadStatus, PeerNode, StateSnapshotDescriptor, VertexId,
+    BoxFuture, BroadcastAck, ConsensusError, DagTransport, DagVertex, ForwardedWriteResult,
+    InclusionReceipt, JoinClusterBundle, MysticetiNode, PeerHeadStatus, PeerNode,
+    StateSnapshotDescriptor, VertexId,
 };
 use heartwood_blobs::{BoxChunkFuture, ChunkStoreError, LocalChunkStore, PeerChunkMesh};
+use heartwood_storage::{CmdOutcome, StateMachineCmd};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tonic::transport::{Channel, Endpoint, Server};
@@ -20,9 +22,10 @@ use crate::proto::{
     BroadcastVertexRequest, BroadcastVertexResponse, ClusterStatusRequest, ClusterStatusResponse,
     FetchSnapshotChunkRequest, FetchSnapshotChunkResponse, FetchSnapshotDescriptorRequest,
     FetchSnapshotDescriptorResponse, FetchVerticesFromRoundRequest, FetchVerticesRequest,
-    FetchVerticesResponse, GetChunkRequest, GetChunkResponse, HasChunkRequest, HasChunkResponse,
-    JoinClusterRequest, JoinClusterResponse, PeerNodeMsg, PutChunkRequest, PutChunkResponse,
-    ReadHeadLsnRequest, ReadHeadLsnResponse, VertexIdMsg,
+    FetchVerticesResponse, ForwardClientWriteRequest, ForwardClientWriteResponse, GetChunkRequest,
+    GetChunkResponse, HasChunkRequest, HasChunkResponse, JoinClusterRequest, JoinClusterResponse,
+    PeerNodeMsg, PutChunkRequest, PutChunkResponse, ReadHeadLsnRequest, ReadHeadLsnResponse,
+    VertexIdMsg,
 };
 
 /// Pooled mutual-TLS HTTP/2 gRPC Mesh Transport implementing both:
@@ -378,6 +381,45 @@ impl DagTransport for TonicMtlsMesh {
             }
         })
     }
+
+    fn forward_client_write<'a>(
+        &'a self,
+        peer: &'a PeerNode,
+        cmd: StateMachineCmd,
+        guaranteed_inclusion_only: bool,
+    ) -> BoxFuture<'a, Result<ForwardedWriteResult, ConsensusError>> {
+        Box::pin(async move {
+            let cmd_bincode = bincode::serialize(&cmd)
+                .map_err(|e| ConsensusError::Serialization(e.to_string()))?;
+            let mut client = self.client_for_addr(&peer.mesh_addr).await?;
+            let resp = client
+                .forward_client_write(ForwardClientWriteRequest {
+                    cmd_bincode,
+                    guaranteed_inclusion_only,
+                })
+                .await
+                .map_err(|e| {
+                    self.channels.remove(&normalize_https_uri(&peer.mesh_addr));
+                    ConsensusError::Transport(e.to_string())
+                })?
+                .into_inner();
+            if !resp.ok {
+                return Err(ConsensusError::Transport(resp.error_msg));
+            }
+            if guaranteed_inclusion_only {
+                let receipt: InclusionReceipt = bincode::deserialize(&resp.inclusion_bincode)
+                    .map_err(|e| ConsensusError::Serialization(e.to_string()))?;
+                Ok(ForwardedWriteResult::Included { receipt })
+            } else {
+                let outcome: CmdOutcome = bincode::deserialize(&resp.outcome_bincode)
+                    .map_err(|e| ConsensusError::Serialization(e.to_string()))?;
+                Ok(ForwardedWriteResult::Executed {
+                    outcome,
+                    committed_lsn: resp.committed_lsn,
+                })
+            }
+        })
+    }
 }
 
 impl PeerChunkMesh for TonicMtlsMesh {
@@ -706,6 +748,69 @@ impl ClusterMeshService for MeshRpcHandler {
         Ok(Response::new(HasChunkResponse {
             exists: self.chunk_store.has_chunk(&r.blake3_hex),
         }))
+    }
+
+    async fn forward_client_write(
+        &self,
+        request: Request<ForwardClientWriteRequest>,
+    ) -> Result<Response<ForwardClientWriteResponse>, Status> {
+        let r = request.into_inner();
+        if self.bft.is_elastic_replica() {
+            return Ok(Response::new(ForwardClientWriteResponse {
+                ok: false,
+                outcome_bincode: Vec::new(),
+                inclusion_bincode: Vec::new(),
+                committed_lsn: 0,
+                error_msg: "Target node is a non-voting Elastic Replica, not a Core Validator"
+                    .into(),
+            }));
+        }
+        let cmd: StateMachineCmd = bincode::deserialize(&r.cmd_bincode)
+            .map_err(|e| Status::invalid_argument(format!("Invalid forwarded cmd: {e}")))?;
+        if r.guaranteed_inclusion_only {
+            match self.bft.submit_write_guaranteed_inclusion(cmd).await {
+                Ok(receipt) => {
+                    let inclusion_bincode = bincode::serialize(&receipt)
+                        .map_err(|e| Status::internal(e.to_string()))?;
+                    Ok(Response::new(ForwardClientWriteResponse {
+                        ok: true,
+                        outcome_bincode: Vec::new(),
+                        inclusion_bincode,
+                        committed_lsn: self.bft.db().applied_lsn(),
+                        error_msg: String::new(),
+                    }))
+                }
+                Err(e) => Ok(Response::new(ForwardClientWriteResponse {
+                    ok: false,
+                    outcome_bincode: Vec::new(),
+                    inclusion_bincode: Vec::new(),
+                    committed_lsn: 0,
+                    error_msg: e.to_string(),
+                })),
+            }
+        } else {
+            match self.bft.submit_write(cmd).await {
+                Ok(outcome) => {
+                    let committed_lsn = self.bft.db().applied_lsn();
+                    let outcome_bincode = bincode::serialize(&outcome)
+                        .map_err(|e| Status::internal(e.to_string()))?;
+                    Ok(Response::new(ForwardClientWriteResponse {
+                        ok: true,
+                        outcome_bincode,
+                        inclusion_bincode: Vec::new(),
+                        committed_lsn,
+                        error_msg: String::new(),
+                    }))
+                }
+                Err(e) => Ok(Response::new(ForwardClientWriteResponse {
+                    ok: false,
+                    outcome_bincode: Vec::new(),
+                    inclusion_bincode: Vec::new(),
+                    committed_lsn: 0,
+                    error_msg: e.to_string(),
+                })),
+            }
+        }
     }
 }
 

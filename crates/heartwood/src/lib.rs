@@ -1,5 +1,6 @@
 //! Heartwood High-Level `HeartwoodApp` Builder Framework for `5+` Node BFT Core APIs.
 
+pub mod autoscale;
 pub mod envelope;
 pub mod genesis;
 pub mod hws_runtime;
@@ -38,12 +39,17 @@ use tokio_stream::Stream;
 use uuid::Uuid;
 
 pub use heartwood_bft::{
-    AccountFreezeCert, AckMode as WriteAckMode, CertifiedSuperadminSpec, DestructiveDdlCert,
-    GovernanceAuthority, KeyResetCert, NodeSigningIdentity, PeerNode as ClusterPeer,
-    RevokeAdminAccountCert, RollbackCert, RollbackMultisigPolicy, RotateNodeDekCert,
-    RotateSuperadminsCert, RuntimePolicyCert, UpsertAdminAccountCert, UpsertAdminRoleCert,
-    canonical_admin_account_pop_bytes, encode_multisig_approvals,
+    AccountFreezeCert, AckMode as WriteAckMode, AutoscaleLeaseCert, CertifiedSuperadminSpec,
+    DestructiveDdlCert, GovernanceAuthority, KeyResetCert, NodeRole, NodeSigningIdentity,
+    PeerNode as ClusterPeer, RevokeAdminAccountCert, RollbackCert, RollbackMultisigPolicy,
+    RotateNodeDekCert, RotateSuperadminsCert, RuntimePolicyCert, UpsertAdminAccountCert,
+    UpsertAdminRoleCert, canonical_admin_account_pop_bytes, encode_multisig_approvals,
     validate_multi_provider_diversity,
+};
+pub use autoscale::{
+    AdvertisedElasticReplica, AutoscaleClusterOptions, ElasticReplicaBootParams, ReplicaLauncherFn,
+    StandbyAgentConfig, StandbyAgentHandle, StandbyAgentStatus, spawn_standby_host_agent,
+    zero_wipe_and_remove_dir,
 };
 pub use heartwood_mesh::AdminClientMtlsIdentity as SuperadminMtlsIdentity;
 pub use envelope::{
@@ -58,9 +64,10 @@ pub use heartwood_gateway::CapabilityClaims as SideAppClaims;
 pub use heartwood_sql::{QueryResultSet, SqlParams};
 pub use heartwood_schema;
 pub use heartwood_storage::{
-    AdminAccountRecord, AdminRoleRecord, ChangeEvent as EventDoc, DecryptionAuditRecord,
-    PrincipalScopeGrantRecord, RejectCode as DomainRejectCode, SecurityThreatRecord,
-    ThreatEnforcementAction,
+    AdminAccountRecord, AdminRoleRecord, AutoscaleAction, AutoscaleLeaseRecord,
+    AutoscalePolicyConfig, ChangeEvent as EventDoc, DecryptionAuditRecord, NodeLoadSample,
+    PersistedAutoscaleState, PrincipalScopeGrantRecord, RejectCode as DomainRejectCode,
+    SecurityThreatRecord, StandbyHostSpec, ThreatEnforcementAction,
 };
 pub use genesis::{
     ClusterGenesisConfig, GenesisDurability, GenesisError, GenesisGovernance, GenesisNetwork,
@@ -465,6 +472,7 @@ pub struct RunningNodeHandle {
     pub bft: Arc<MysticetiNode>,
     pub http_addr: SocketAddr,
     pub mesh_addr: SocketAddr,
+    sec_state: security::HttpSecurityState,
     ready_rx: watch::Receiver<bool>,
     http_stop: Option<oneshot::Sender<()>>,
     http_task: Option<JoinHandle<()>>,
@@ -472,6 +480,7 @@ pub struct RunningNodeHandle {
     mesh_task: Option<JoinHandle<()>>,
     archiver_task: Option<JoinHandle<()>>,
     threat_promoter_task: Option<JoinHandle<()>>,
+    autoscale_task: Option<JoinHandle<()>>,
 }
 
 impl RunningNodeHandle {
@@ -512,11 +521,21 @@ impl RunningNodeHandle {
         if let Some(t) = self.threat_promoter_task.take() {
             t.abort();
         }
+        if let Some(t) = self.autoscale_task.take() {
+            t.abort();
+        }
         Ok(())
+    }
+
+    pub fn set_synthetic_load_override(&self, load_pct: Option<u8>) {
+        self.sec_state.set_synthetic_load_override(load_pct);
     }
 
     pub fn hard_crash_stop(&mut self) {
         self.bft.stop();
+        if let Some(task) = self.autoscale_task.take() {
+            task.abort();
+        }
         if let Some(task) = self.threat_promoter_task.take() {
             task.abort();
         }
@@ -556,6 +575,8 @@ pub struct HeartwoodApp {
     trusted_proxy_cidrs: Vec<String>,
     pow_difficulty_bits: u8,
     max_blob_size_bytes: u64,
+    node_role: NodeRole,
+    autoscale_opts: Option<AutoscaleClusterOptions>,
 }
 
 pub type DistributedApp = HeartwoodApp;
@@ -583,7 +604,22 @@ impl HeartwoodApp {
             trusted_proxy_cidrs: Vec::new(),
             pow_difficulty_bits: 14,
             max_blob_size_bytes: DEFAULT_MAX_BLOB_SIZE_BYTES,
+            node_role: NodeRole::CoreValidator,
+            autoscale_opts: None,
         }
+    }
+
+    /// Configures this node's role (`CoreValidator` vs. non-voting `ElasticReplica`).
+    pub fn node_role(mut self, role: NodeRole) -> Self {
+        self.node_role = role;
+        self
+    }
+
+    /// Enables quorum-certified (`4-of-5`) elastic autoscaling with persisted realtime
+    /// `_cluster_node_telemetry` load monitoring and `(f + 1)` Byzantine trimmed-median hysteresis.
+    pub fn autoscale(mut self, opts: AutoscaleClusterOptions) -> Self {
+        self.autoscale_opts = Some(opts);
+        self
     }
 
     /// Configures a new `HeartwoodApp` directly from a validated `cluster_genesis.json`.
@@ -755,9 +791,21 @@ impl HeartwoodApp {
         self
     }
 
-    pub async fn start_node(self, cfg: NodeRuntimeConfig) -> anyhow::Result<RunningNodeHandle> {
+    pub async fn start_node(self, mut cfg: NodeRuntimeConfig) -> anyhow::Result<RunningNodeHandle> {
         heartwood_wal::harden_process_memory();
         let _ = self.default_ack_mode;
+
+        // Non-voting Elastic Replicas automatically generate an ephemeral RAM-only CSPRNG 32-byte DEK
+        // if none was explicitly supplied, guaranteeing encrypted local staging with zero static disk secrets.
+        if self.node_role == NodeRole::ElasticReplica && cfg.disk_encryption_key.is_none() {
+            use ring::rand::{SecureRandom, SystemRandom};
+            let rng = SystemRandom::new();
+            let mut eph_dek = [0u8; 32];
+            rng.fill(&mut eph_dek)
+                .map_err(|_| anyhow::anyhow!("CSPRNG failed generating ephemeral replica DEK"))?;
+            cfg.disk_encryption_key = Some(eph_dek);
+            heartwood_wal::wipe_slice(&mut eph_dek);
+        }
 
         // Fail-Closed All-or-Nothing Security Pre-Flight Gate!
         if self.security_profile == SecurityProfile::AllOrNothing {
@@ -871,6 +919,7 @@ impl HeartwoodApp {
             }
         }
         bft_cfg = bft_cfg
+            .with_node_role(self.node_role)
             .with_multi_provider_isolation(self.enforce_multi_provider_isolation)
             .with_joining_via_seed(cfg.join_seed_mesh.is_some());
 
@@ -957,7 +1006,14 @@ impl HeartwoodApp {
                 sec_state.sync_replicated_threats(persisted_threats);
             }
         }
-        let threat_promoter_task = Some(sec_state.spawn_preemptive_threat_promoter(Arc::clone(&bft)));
+        let threat_promoter_task =
+            Some(sec_state.spawn_preemptive_threat_promoter(Arc::clone(&bft)));
+        let autoscale_task = Some(autoscale::spawn_autoscale_daemon(
+            self.platform_name.clone(),
+            Arc::clone(&bft),
+            sec_state.clone(),
+            self.autoscale_opts.clone(),
+        ));
         let required_e2ee_scopes = self
             .hws_schema
             .as_ref()
@@ -1074,11 +1130,19 @@ impl HeartwoodApp {
                 ctx.clone(),
                 Arc::clone(&live_policy),
                 Arc::clone(&allow_key_reset_flag),
+            ))
+            .merge(autoscale::autoscale_admin_router(
+                Arc::clone(&bft),
+                bft.db().clone(),
             ));
 
         let api_routes = Router::new()
             .nest("/sideapp/v1", gateway.http_router())
             .merge(envelope::pfs_handshake_router(pfs_state.clone()))
+            .merge(autoscale::autoscale_public_router(
+                self.platform_name.clone(),
+                Arc::clone(&bft),
+            ))
             .merge(ops_router)
             .merge(hws_routes)
             .merge(app_routes)
@@ -1139,7 +1203,7 @@ impl HeartwoodApp {
                 envelope::envelope_encryption_middleware,
             ))
             .layer(axum::middleware::from_fn_with_state(
-                sec_state,
+                sec_state.clone(),
                 security::security_headers_cors_and_ratelimit,
             ));
 
@@ -1201,7 +1265,16 @@ impl HeartwoodApp {
         }
 
         let (ready_tx, ready_rx) = watch::channel(false);
-        if named_migrations.is_empty() || cfg.join_seed_mesh.is_some() {
+        if self.node_role == NodeRole::ElasticReplica {
+            let bft_boot = Arc::clone(&bft);
+            let ready_flag_boot = Arc::clone(&ready_flag);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let _ = bft_boot.sync_replica_to_quorum_head().await;
+                ready_flag_boot.store(true, Ordering::Release);
+                let _ = ready_tx.send(true);
+            });
+        } else if named_migrations.is_empty() || cfg.join_seed_mesh.is_some() {
             ready_flag.store(true, Ordering::Release);
             let _ = ready_tx.send(true);
         } else {
@@ -1329,6 +1402,7 @@ impl HeartwoodApp {
             bft,
             http_addr: bound_http_addr,
             mesh_addr: bound_mesh_addr,
+            sec_state,
             ready_rx,
             http_stop: Some(http_stop_tx),
             http_task: Some(http_task),
@@ -1336,6 +1410,7 @@ impl HeartwoodApp {
             mesh_task: Some(mesh_task),
             archiver_task,
             threat_promoter_task,
+            autoscale_task,
         })
     }
 

@@ -9,13 +9,13 @@ use heartwood_blobs::{BlobPinRecord, BlobVault, BlobVaultError};
 use heartwood_btree::{BPlusTree, BTreeError, Value, encode_sortable_key};
 use heartwood_sql::{
     AlterTableStmt, Catalog, QueryResultSet, SPACE_ADMIN_ACCOUNTS, SPACE_ADMIN_ROLES,
-    SPACE_BLOB_MANIFESTS, SPACE_CATALOG_HISTORY, SPACE_DECRYPTION_AUDIT,
+    SPACE_AUTOSCALE_STATE, SPACE_BLOB_MANIFESTS, SPACE_CATALOG_HISTORY, SPACE_DECRYPTION_AUDIT,
     SPACE_E2EE_SCOPE_GRANTS, SPACE_FROZEN_PRINCIPALS, SPACE_GOVERNANCE_POLICY,
-    SPACE_HISTORY_ARCHIVES, SPACE_ROLLBACK_AUDIT, SPACE_SECURITY_THREATS, SPACE_TX_IDEMPOTENCY,
-    SPACE_TX_IDEMPOTENCY_EXPIRY, SqlError, SqlExecutor, SqlParams, Statement, TableSchema,
-    coerce_to_column_type, default_placeholder_for_type, format_pk_string,
-    history_json_to_typed_value, insert_into_index, json_to_sql_value, parse_standalone_expr,
-    row_to_redacted_json,
+    SPACE_HISTORY_ARCHIVES, SPACE_NODE_TELEMETRY, SPACE_ROLLBACK_AUDIT, SPACE_SECURITY_THREATS,
+    SPACE_TX_IDEMPOTENCY, SPACE_TX_IDEMPOTENCY_EXPIRY, SqlError, SqlExecutor, SqlParams,
+    Statement, TableSchema, coerce_to_column_type, default_placeholder_for_type,
+    format_pk_string, history_json_to_typed_value, insert_into_index, json_to_sql_value,
+    parse_standalone_expr, row_to_redacted_json,
 };
 use heartwood_wal::{
     PageSource, SavepointOverlay, SnapshotChunkManifest, SnapshotStagingImporter, SnapshotView,
@@ -28,8 +28,10 @@ use tokio::sync::{broadcast, watch};
 use tokio_stream::Stream;
 
 use crate::events::{
-    ChangeEvent, CmdOutcome, CmdPayload, HistoryArchiveSegment, RejectCode, SourceKind,
+    AutoscaleAction, AutoscaleLeaseRecord, ChangeEvent, CmdOutcome, CmdPayload,
+    HistoryArchiveSegment, NodeLoadSample, PersistedAutoscaleState, RejectCode, SourceKind,
     StateMachineCmd, ThreatEnforcementAction, ValidatorThreatObservation,
+    canonical_node_telemetry_proof_bytes,
 };
 
 const SPACE_NOSQL_EVENTS: u32 = 5;
@@ -569,6 +571,19 @@ pub trait RollbackCertVerifier: Send + Sync {
     /// Synchronously updates the node's `< 50 ns` in-memory L7 Edge Shield whenever
     /// `SPACE_SECURITY_THREATS` changes in consensus.
     fn sync_active_security_threats(&self, _active_threats: Vec<SecurityThreatRecord>) {}
+
+    /// Verifies a Core Validator `Ed25519` signature (or an active leased Elastic Replica's
+    /// registered `Ed25519` pubkey when `expected_elastic_pubkey` is `Some(...)`), returning
+    /// `(max_byzantine_faults_f, quorum_size_q, core_validator_count_n)`.
+    fn verify_node_autoscale_signature(
+        &self,
+        _signer_node_id: u64,
+        _expected_elastic_pubkey: Option<[u8; 32]>,
+        _proof_bytes: &[u8],
+        _sig: &[u8],
+    ) -> Result<(usize, usize, usize), String> {
+        Err("Node autoscale signature verification not configured".into())
+    }
 }
 
 /// Immutable forward-only audit entry persisted in `SPACE_ROLLBACK_AUDIT` whenever an
@@ -702,6 +717,54 @@ impl HeartwoodDatabase {
     ) -> Result<Vec<SecurityThreatRecord>, HeartwoodDbError> {
         let snap = self.storage.latest_snapshot();
         Ok(Self::read_active_security_threats_on(&*snap, None, now_ms))
+    }
+
+    /// Reads the current consensus-replicated elastic autoscaling state from `SPACE_AUTOSCALE_STATE`.
+    pub fn autoscale_state(&self) -> Option<PersistedAutoscaleState> {
+        let snap = self.storage.latest_snapshot();
+        let tree = BPlusTree::new(SPACE_AUTOSCALE_STATE);
+        let root_key = encode_sortable_key(&[Value::Text("autoscale_v1".into())]);
+        tree.get(&*snap, None, &root_key)
+            .ok()
+            .flatten()
+            .and_then(|raw| bincode::deserialize::<PersistedAutoscaleState>(&raw).ok())
+    }
+
+    /// Lists the latest persisted load telemetry row for every reporting Core Validator and Elastic Replica.
+    pub fn list_latest_node_telemetry(&self) -> Vec<NodeLoadSample> {
+        let snap = self.storage.latest_snapshot();
+        let tree = BPlusTree::new(SPACE_NODE_TELEMETRY);
+        let latest_end = encode_sortable_key(&[Value::BigInt(1), Value::BigInt(0)]);
+        let Ok(rows) = tree.range_scan(&*snap, None, None, Some(&latest_end)) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for (_, raw) in rows {
+            if let Ok(s) = bincode::deserialize::<NodeLoadSample>(&raw) {
+                out.push(s);
+            }
+        }
+        out
+    }
+
+    /// Lists the most recent `max_rows` historical load telemetry rows from `SPACE_NODE_TELEMETRY`.
+    pub fn list_node_telemetry_history(&self, max_rows: usize) -> Vec<NodeLoadSample> {
+        let snap = self.storage.latest_snapshot();
+        let tree = BPlusTree::new(SPACE_NODE_TELEMETRY);
+        let hist_start =
+            encode_sortable_key(&[Value::BigInt(1), Value::BigInt(0), Value::BigInt(0)]);
+        let Ok(rows) = tree.range_scan(&*snap, None, Some(&hist_start), None) else {
+            return Vec::new();
+        };
+        let cap = max_rows.clamp(1, 2_048);
+        let skip = rows.len().saturating_sub(cap);
+        let mut out = Vec::with_capacity(rows.len().saturating_sub(skip));
+        for (_, raw) in rows.into_iter().skip(skip) {
+            if let Ok(s) = bincode::deserialize::<NodeLoadSample>(&raw) {
+                out.push(s);
+            }
+        }
+        out
     }
 
     pub fn read_active_security_threats_on(
@@ -2018,6 +2081,15 @@ impl HeartwoodDatabase {
         }
         self.blob_vault.load_pins(loaded_pins);
 
+        if let Some(verifier) = self.rollback_cert_verifier() {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let active = Self::read_active_security_threats_on(&self.storage, None, now_ms);
+            verifier.sync_active_security_threats(active);
+        }
+
         let _ = self.lsn_tx.send(lsn);
         Ok(lsn)
     }
@@ -2599,6 +2671,15 @@ impl HeartwoodDatabase {
             }
         }
         self.blob_vault.load_pins(loaded_pins);
+
+        if let Some(verifier) = self.rollback_cert_verifier() {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let active = Self::read_active_security_threats_on(&self.storage, None, now_ms);
+            verifier.sync_active_security_threats(active);
+        }
 
         let _ = self.lsn_tx.send(lsn);
         Ok(lsn)
@@ -4043,6 +4124,370 @@ impl HeartwoodDatabase {
                     CmdOutcome::SecurityThreatsUpdated {
                         lsn,
                         active_threats: count,
+                    },
+                    Vec::new(),
+                    Vec::new(),
+                ))
+            }
+            CmdPayload::ConfigureAutoscale {
+                platform,
+                policy,
+                standby_hosts,
+            } => {
+                if policy.min_core_validators < 3
+                    || policy.scale_down_threshold_pct >= policy.scale_up_threshold_pct
+                    || policy.scale_up_threshold_pct > 100
+                {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::SchemaOrParseError,
+                        message: "Invalid AutoscalePolicyConfig thresholds (require min_core_validators >= 3 and scale_down < scale_up <= 100)".into(),
+                    });
+                }
+                let state_tree = BPlusTree::new(SPACE_AUTOSCALE_STATE);
+                let _ = state_tree.ensure_initialized(&self.storage, overlay);
+                let root_key = encode_sortable_key(&[Value::Text("autoscale_v1".into())]);
+                let mut state = state_tree
+                    .get(&self.storage, Some(overlay), &root_key)
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| bincode::deserialize::<PersistedAutoscaleState>(&raw).ok())
+                    .unwrap_or_default();
+
+                state.enabled = true;
+                state.platform = platform.clone();
+                state.policy = policy.clone();
+                state.standby_hosts = standby_hosts.clone();
+                let _ = state_tree.insert(
+                    &self.storage,
+                    overlay,
+                    &root_key,
+                    &bincode::serialize(&state).unwrap_or_default(),
+                    true,
+                );
+                Ok((
+                    CmdOutcome::AutoscaleUpdated {
+                        lsn,
+                        trimmed_median_load_pct: state.last_trimmed_median_load_pct,
+                        desired_elastic_replicas: state.desired_elastic_replicas,
+                        active_replicas: state.active_replica_ids.len(),
+                    },
+                    Vec::new(),
+                    Vec::new(),
+                ))
+            }
+            CmdPayload::ReportNodeTelemetry { sample, node_sig } => {
+                if sample.load_pct > 100 {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::SchemaOrParseError,
+                        message: "NodeLoadSample.load_pct must be in 0..=100".into(),
+                    });
+                }
+                let Some(verifier) = self.rollback_cert_verifier() else {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::Unauthorized,
+                        message: "Autoscale signature verifier not configured".into(),
+                    });
+                };
+
+                let state_tree = BPlusTree::new(SPACE_AUTOSCALE_STATE);
+                let _ = state_tree.ensure_initialized(&self.storage, overlay);
+                let root_key = encode_sortable_key(&[Value::Text("autoscale_v1".into())]);
+                let mut state = state_tree
+                    .get(&self.storage, Some(overlay), &root_key)
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| bincode::deserialize::<PersistedAutoscaleState>(&raw).ok())
+                    .unwrap_or_default();
+
+                let elastic_pk = if sample.is_elastic_replica {
+                    if !state.active_replica_ids.contains(&sample.node_id) {
+                        return Err(CmdOutcome::Rejected {
+                            code: RejectCode::Unauthorized,
+                            message: format!(
+                                "Elastic replica {} does not hold an active autoscale lease",
+                                sample.node_id
+                            ),
+                        });
+                    }
+                    let Some(spec) = state
+                        .standby_hosts
+                        .iter()
+                        .find(|h| h.replica_node_id == sample.node_id)
+                    else {
+                        return Err(CmdOutcome::Rejected {
+                            code: RejectCode::Unauthorized,
+                            message: format!("Unknown elastic replica {}", sample.node_id),
+                        });
+                    };
+                    Some(spec.replica_ed25519_pubkey)
+                } else {
+                    None
+                };
+
+                let proof = canonical_node_telemetry_proof_bytes(sample);
+                let (max_f, _quorum_q, _core_n) = verifier
+                    .verify_node_autoscale_signature(sample.node_id, elastic_pk, &proof, node_sig)
+                    .map_err(|message| CmdOutcome::Rejected {
+                        code: RejectCode::Unauthorized,
+                        message,
+                    })?;
+
+                let hlc_ms = hlc_ts >> 16;
+                let wave_now_ms = if hlc_ms > 0 {
+                    hlc_ms
+                } else {
+                    sample.timestamp_ms
+                };
+                let tel_tree = BPlusTree::new(SPACE_NODE_TELEMETRY);
+                let _ = tel_tree.ensure_initialized(&self.storage, overlay);
+
+                // 1. Upsert latest per-node telemetry slot (`tag = 0`) + append historical row (`tag = 1`)
+                let mut persisted_sample = sample.clone();
+                persisted_sample.timestamp_ms = wave_now_ms;
+                let raw_sample = bincode::serialize(&persisted_sample).unwrap_or_default();
+                let latest_key =
+                    encode_sortable_key(&[Value::BigInt(0), Value::BigInt(sample.node_id as i64)]);
+                let hist_key = encode_sortable_key(&[
+                    Value::BigInt(1),
+                    Value::BigInt(wave_now_ms as i64),
+                    Value::BigInt(sample.node_id as i64),
+                ]);
+                let _ = tel_tree.insert(&self.storage, overlay, &latest_key, &raw_sample, true);
+                let _ = tel_tree.insert(&self.storage, overlay, &hist_key, &raw_sample, true);
+
+                // 2. Deterministic time-series retention pruning (TTL + hard 2,048-row cap -> zero disk bloat)
+                let retention_ms = if state.policy.telemetry_retention_ms > 0 {
+                    state.policy.telemetry_retention_ms
+                } else {
+                    24 * 3_600 * 1_000
+                };
+                let hist_start = encode_sortable_key(&[
+                    Value::BigInt(1),
+                    Value::BigInt(0),
+                    Value::BigInt(0),
+                ]);
+                if let Ok(hist_rows) =
+                    tel_tree.range_scan(&self.storage, Some(overlay), Some(&hist_start), None)
+                {
+                    let excess = hist_rows.len().saturating_sub(2_048);
+                    for (idx, (k, v)) in hist_rows.into_iter().enumerate() {
+                        let expired = bincode::deserialize::<NodeLoadSample>(&v)
+                            .map(|r| wave_now_ms.saturating_sub(r.timestamp_ms) > retention_ms)
+                            .unwrap_or(true);
+                        if idx < excess || expired {
+                            let _ = tel_tree.delete(&self.storage, overlay, &k);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+
+                // 3. Evaluate Byzantine-safe `(f + 1)` trimmed-median load across Core Validators!
+                if state.enabled {
+                    let latest_end = encode_sortable_key(&[Value::BigInt(1), Value::BigInt(0)]);
+                    let mut core_loads: Vec<u8> = Vec::new();
+                    if let Ok(latest_rows) =
+                        tel_tree.range_scan(&self.storage, Some(overlay), None, Some(&latest_end))
+                    {
+                        for (_, raw) in latest_rows {
+                            if let Ok(s) = bincode::deserialize::<NodeLoadSample>(&raw) {
+                                if !s.is_elastic_replica
+                                    && wave_now_ms.saturating_sub(s.timestamp_ms)
+                                        <= state.policy.sample_stale_ms
+                                {
+                                    core_loads.push(s.load_pct);
+                                }
+                            }
+                        }
+                    }
+                    core_loads.sort_unstable();
+                    let min_honest_samples = (2 * max_f) + 1;
+                    if core_loads.len() >= min_honest_samples {
+                        let trimmed = &core_loads[max_f..core_loads.len() - max_f];
+                        let median_load = trimmed[trimmed.len() / 2];
+                        state.last_trimmed_median_load_pct = median_load;
+
+                        if median_load >= state.policy.scale_up_threshold_pct {
+                            state.low_load_since_ms = None;
+                            let since = *state.high_load_since_ms.get_or_insert(wave_now_ms);
+                            if wave_now_ms.saturating_sub(since) >= state.policy.scale_up_sustain_ms
+                                && (state.active_replica_ids.len() as u32)
+                                    < state.policy.max_elastic_replicas
+                            {
+                                let next_host = state
+                                    .standby_hosts
+                                    .iter()
+                                    .find(|h| !state.active_replica_ids.contains(&h.replica_node_id))
+                                    .cloned();
+                                if let Some(host) = next_host {
+                                    state
+                                        .draining_replica_ids
+                                        .retain(|&id| id != host.replica_node_id);
+                                    state.active_replica_ids.push(host.replica_node_id);
+                                    state.desired_elastic_replicas =
+                                        state.active_replica_ids.len() as u32;
+                                    state.next_lease_epoch += 1;
+                                    let lease = AutoscaleLeaseRecord {
+                                        platform: state.platform.clone(),
+                                        lease_epoch: state.next_lease_epoch,
+                                        action: AutoscaleAction::ActivateElasticReplica,
+                                        replica_node_id: host.replica_node_id,
+                                        standby_agent_url: host.standby_agent_url,
+                                        replica_https_addr: host.replica_https_addr,
+                                        replica_mesh_addr: host.replica_mesh_addr,
+                                        replica_ed25519_pubkey: host.replica_ed25519_pubkey,
+                                        issued_at_ms: wave_now_ms,
+                                        expires_at_ms: wave_now_ms
+                                            .saturating_add(state.policy.lease_ttl_ms),
+                                        validator_signatures: BTreeMap::new(),
+                                    };
+                                    state.leases.insert(host.replica_node_id, lease);
+                                    state.high_load_since_ms = Some(wave_now_ms);
+                                    state.last_scale_change_ms = wave_now_ms;
+                                }
+                            }
+                        } else if median_load <= state.policy.scale_down_threshold_pct {
+                            state.high_load_since_ms = None;
+                            if !state.active_replica_ids.is_empty() {
+                                let since = *state.low_load_since_ms.get_or_insert(wave_now_ms);
+                                if wave_now_ms.saturating_sub(since)
+                                    >= state.policy.scale_down_cooldown_ms
+                                {
+                                    // Scale down 1 Elastic Replica toward the 5-node Core Validator floor
+                                    if let Some(rid) = state.active_replica_ids.pop() {
+                                        state.desired_elastic_replicas =
+                                            state.active_replica_ids.len() as u32;
+                                        if !state.draining_replica_ids.contains(&rid) {
+                                            state.draining_replica_ids.push(rid);
+                                        }
+                                        // Purge retired replica's latest telemetry slot
+                                        let r_key = encode_sortable_key(&[
+                                            Value::BigInt(0),
+                                            Value::BigInt(rid as i64),
+                                        ]);
+                                        let _ = tel_tree.delete(&self.storage, overlay, &r_key);
+                                        if let Some(host) = state
+                                            .standby_hosts
+                                            .iter()
+                                            .find(|h| h.replica_node_id == rid)
+                                            .cloned()
+                                        {
+                                            state.next_lease_epoch += 1;
+                                            let lease = AutoscaleLeaseRecord {
+                                                platform: state.platform.clone(),
+                                                lease_epoch: state.next_lease_epoch,
+                                                action:
+                                                    AutoscaleAction::DrainAndWipeElasticReplica,
+                                                replica_node_id: rid,
+                                                standby_agent_url: host.standby_agent_url,
+                                                replica_https_addr: host.replica_https_addr,
+                                                replica_mesh_addr: host.replica_mesh_addr,
+                                                replica_ed25519_pubkey: host.replica_ed25519_pubkey,
+                                                issued_at_ms: wave_now_ms,
+                                                expires_at_ms: wave_now_ms
+                                                    .saturating_add(state.policy.lease_ttl_ms),
+                                                validator_signatures: BTreeMap::new(),
+                                            };
+                                            state.leases.insert(rid, lease);
+                                        }
+                                        state.low_load_since_ms = Some(wave_now_ms);
+                                        state.last_scale_change_ms = wave_now_ms;
+                                    }
+                                }
+                            } else {
+                                state.low_load_since_ms = None;
+                            }
+                        } else {
+                            // Deadband between scale_down_threshold_pct and scale_up_threshold_pct
+                            state.high_load_since_ms = None;
+                            state.low_load_since_ms = None;
+                        }
+                    }
+
+                    let _ = state_tree.insert(
+                        &self.storage,
+                        overlay,
+                        &root_key,
+                        &bincode::serialize(&state).unwrap_or_default(),
+                        true,
+                    );
+                }
+
+                Ok((
+                    CmdOutcome::AutoscaleUpdated {
+                        lsn,
+                        trimmed_median_load_pct: state.last_trimmed_median_load_pct,
+                        desired_elastic_replicas: state.desired_elastic_replicas,
+                        active_replicas: state.active_replica_ids.len(),
+                    },
+                    Vec::new(),
+                    Vec::new(),
+                ))
+            }
+            CmdPayload::EndorseAutoscaleLease {
+                replica_node_id,
+                lease_epoch,
+                validator_node_id,
+                validator_sig,
+            } => {
+                let Some(verifier) = self.rollback_cert_verifier() else {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::Unauthorized,
+                        message: "Autoscale signature verifier not configured".into(),
+                    });
+                };
+                let state_tree = BPlusTree::new(SPACE_AUTOSCALE_STATE);
+                let _ = state_tree.ensure_initialized(&self.storage, overlay);
+                let root_key = encode_sortable_key(&[Value::Text("autoscale_v1".into())]);
+                let Some(mut state) = state_tree
+                    .get(&self.storage, Some(overlay), &root_key)
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| bincode::deserialize::<PersistedAutoscaleState>(&raw).ok())
+                else {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::NotFound,
+                        message: "Autoscale state not initialized".into(),
+                    });
+                };
+                let Some(lease) = state.leases.get_mut(replica_node_id) else {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::NotFound,
+                        message: format!("No autoscale lease for replica {replica_node_id}"),
+                    });
+                };
+                if lease.lease_epoch != *lease_epoch {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::WriteConflict,
+                        message: format!(
+                            "Stale lease endorsement epoch {} (active epoch is {})",
+                            lease_epoch, lease.lease_epoch
+                        ),
+                    });
+                }
+                let proof = lease.canonical_proof_bytes();
+                verifier
+                    .verify_node_autoscale_signature(*validator_node_id, None, &proof, validator_sig)
+                    .map_err(|message| CmdOutcome::Rejected {
+                        code: RejectCode::Unauthorized,
+                        message,
+                    })?;
+                lease
+                    .validator_signatures
+                    .insert(*validator_node_id, validator_sig.clone());
+                let _ = state_tree.insert(
+                    &self.storage,
+                    overlay,
+                    &root_key,
+                    &bincode::serialize(&state).unwrap_or_default(),
+                    true,
+                );
+                Ok((
+                    CmdOutcome::AutoscaleUpdated {
+                        lsn,
+                        trimmed_median_load_pct: state.last_trimmed_median_load_pct,
+                        desired_elastic_replicas: state.desired_elastic_replicas,
+                        active_replicas: state.active_replica_ids.len(),
                     },
                     Vec::new(),
                     Vec::new(),
