@@ -20,11 +20,13 @@ pub use heartwood_wal::{
 pub type HybridDatabase = HeartwoodDatabase;
 pub type HybridDbError = HeartwoodDbError;
 pub use events::{
-    AutoscaleAction, AutoscaleLeaseRecord, AutoscalePolicyConfig, ChangeEvent, CmdOutcome,
-    CmdPayload, HistoryArchiveSegment, NodeLoadSample, PersistedAutoscaleState, RejectCode,
-    SourceKind, StandbyHostSpec, StateMachineCmd, ThreatEnforcementAction,
-    ValidatorThreatObservation, canonical_autoscale_lease_proof_bytes,
-    canonical_node_telemetry_proof_bytes,
+    AcmeChallengeKind, AcmeChallengeRecord, AutoscaleAction, AutoscaleLeaseRecord,
+    AutoscalePolicyConfig, ChangeEvent, CmdOutcome, CmdPayload, HistoryArchiveSegment,
+    NodeLoadSample, PersistedAutoscaleState, PersistedClusterTlsBundle, RejectCode, SourceKind,
+    StandbyHostSpec, StateMachineCmd, ThreatEnforcementAction, ValidatorThreatObservation,
+    canonical_acme_challenge_proof_bytes, canonical_acme_dns_ready_proof_bytes,
+    canonical_acme_remove_proof_bytes, canonical_autoscale_lease_proof_bytes,
+    canonical_cluster_tls_bundle_proof_bytes, canonical_node_telemetry_proof_bytes,
 };
 
 #[cfg(test)]

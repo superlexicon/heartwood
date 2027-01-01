@@ -44,7 +44,9 @@ use ring::agreement::{EphemeralPrivateKey, UnparsedPublicKey as X25519PeerKey, X
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{ED25519, UnparsedPublicKey as Ed25519Verifier};
 use rustls::RootCertStore;
-use rustls::server::WebPkiClientVerifier;
+use rustls::pki_types::PrivateKeyDer;
+use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
+use rustls::sign::CertifiedKey;
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -61,6 +63,193 @@ const BFT_NODE_SIGN_DOMAIN: &[u8] = b"HEARTWOOD-MYSTICETI-BFT-V3:";
 const DEFAULT_PFS_SESSION_TTL_MS: u64 = 15 * 60 * 1_000;
 pub const PFS_TICKET_EPOCH_DURATION_MS: u64 = 15 * 60 * 1_000;
 const PFS_TICKET_SLOT_PREFIX: &str = "hw_pfs_slot_v2:";
+
+/// Zero-downtime hot-reloading TLS 1.3 certificate resolver (`ResolvesServerCert`) that:
+/// 1. Atomically swaps renewed BFT-replicated WebPKI / Let's Encrypt certificate chains in RAM
+///    (`0` dropped TCP/HTTP2/SSE streams, `0` process restarts), keeping `PfsEnvelopeState`'s
+///    inner `node_x509_blake3` signature binding synchronized in lockstep.
+/// 2. Answers RFC 8737 `TLS-ALPN-01` (`acme-tls/1`) validation handshakes directly on port `443`
+///    from `SPACE_ACME_CHALLENGES` (port `80` stays closed, zero external Certbot required).
+pub struct DynamicTlsCertResolver {
+    active_cert: RwLock<Arc<CertifiedKey>>,
+    active_x509_blake3: RwLock<[u8; 32]>,
+    active_epoch: AtomicU64,
+    active_domains: RwLock<Vec<String>>,
+    db: RwLock<Option<heartwood_storage::HeartwoodDatabase>>,
+    pfs_state: RwLock<Option<PfsEnvelopeState>>,
+    alpn_cache: DashMap<(String, [u8; 32]), Arc<CertifiedKey>>,
+}
+
+impl std::fmt::Debug for DynamicTlsCertResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DynamicTlsCertResolver")
+            .field("active_epoch", &self.active_epoch.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+#[allow(deprecated)]
+fn certified_key_from_pem(cert_chain_pem: &str, key_pem: &str) -> anyhow::Result<CertifiedKey> {
+    ensure_rustls_crypto_provider();
+    let mut cert_reader = BufReader::new(cert_chain_pem.as_bytes());
+    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader).collect::<Result<_, _>>()?;
+    if certs.is_empty() {
+        anyhow::bail!("No X.509 certificates found in cert_chain_pem");
+    }
+    let mut key_reader = BufReader::new(key_pem.as_bytes());
+    let priv_key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)?
+        .ok_or_else(|| anyhow::anyhow!("No private key found in key_pem"))?;
+    let provider = rustls::crypto::ring::default_provider();
+    let ck = CertifiedKey::from_der(certs, priv_key, &provider)?;
+    Ok(ck)
+}
+
+impl DynamicTlsCertResolver {
+    pub fn from_initial_identity(identity: &NodeMtlsIdentity) -> anyhow::Result<Arc<Self>> {
+        let ck = certified_key_from_pem(&identity.cert_pem, &identity.key_pem)?;
+        let init_hash = *blake3::hash(identity.cert_pem.as_bytes()).as_bytes();
+        Ok(Arc::new(Self {
+            active_cert: RwLock::new(Arc::new(ck)),
+            active_x509_blake3: RwLock::new(init_hash),
+            active_epoch: AtomicU64::new(0),
+            active_domains: RwLock::new(Vec::new()),
+            db: RwLock::new(None),
+            pfs_state: RwLock::new(None),
+            alpn_cache: DashMap::new(),
+        }))
+    }
+
+    pub fn bind_runtime(
+        &self,
+        db: heartwood_storage::HeartwoodDatabase,
+        pfs_state: PfsEnvelopeState,
+    ) {
+        let cur_hash = *self.active_x509_blake3.read();
+        pfs_state.set_node_x509_blake3(cur_hash);
+        *self.db.write() = Some(db);
+        *self.pfs_state.write() = Some(pfs_state);
+    }
+
+    pub fn active_bundle_epoch(&self) -> u64 {
+        self.active_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn active_domains(&self) -> Vec<String> {
+        self.active_domains.read().clone()
+    }
+
+    pub fn active_x509_blake3_hex(&self) -> String {
+        hex::encode(*self.active_x509_blake3.read())
+    }
+
+    /// Atomically hot-swaps the active X.509 certificate chain + private signing key in RAM
+    /// without dropping any in-flight HTTP/2 or SSE connection.
+    pub fn hot_swap_pem(
+        &self,
+        bundle_epoch: u64,
+        domains: Vec<String>,
+        cert_chain_pem: &str,
+        key_pem: &str,
+    ) -> anyhow::Result<()> {
+        let ck = certified_key_from_pem(cert_chain_pem, key_pem)?;
+        let new_hash = *blake3::hash(cert_chain_pem.as_bytes()).as_bytes();
+        *self.active_cert.write() = Arc::new(ck);
+        *self.active_x509_blake3.write() = new_hash;
+        *self.active_domains.write() = domains;
+        self.active_epoch.store(bundle_epoch, Ordering::Release);
+        if let Some(ref pfs) = *self.pfs_state.read() {
+            pfs.set_node_x509_blake3(new_hash);
+        }
+        Ok(())
+    }
+
+    #[allow(deprecated)]
+    fn build_or_get_acme_alpn_cert(
+        &self,
+        sni: &str,
+        sha256_digest: [u8; 32],
+    ) -> Option<Arc<CertifiedKey>> {
+        let clean_sni = sni.trim().trim_end_matches('.').to_ascii_lowercase();
+        if clean_sni.is_empty() {
+            return None;
+        }
+        let cache_key = (clean_sni.clone(), sha256_digest);
+        if let Some(hit) = self.alpn_cache.get(&cache_key) {
+            return Some(Arc::clone(hit.value()));
+        }
+        let kp = rcgen::KeyPair::generate().ok()?;
+        let mut params = rcgen::CertificateParams::new(vec![clean_sni]).ok()?;
+        params
+            .custom_extensions
+            .push(rcgen::CustomExtension::new_acme_identifier(&sha256_digest));
+        let cert = params.self_signed(&kp).ok()?;
+        let cert_pem = cert.pem();
+        let key_pem = kp.serialize_pem();
+        let mut cert_reader = BufReader::new(cert_pem.as_bytes());
+        let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+            .collect::<Result<_, _>>()
+            .ok()?;
+        let mut key_reader = BufReader::new(key_pem.as_bytes());
+        let priv_key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)
+            .ok()
+            .flatten()?;
+        let provider = rustls::crypto::ring::default_provider();
+        let signing_key = provider.key_provider.load_private_key(priv_key).ok()?;
+        // Construct `CertifiedKey::new` directly because `webpki::ParsedCertificate` inside
+        // `CertifiedKey::from_der` rejects RFC 8737's critical `id-pe-acmeIdentifier` extension!
+        let ck = CertifiedKey::new(certs, signing_key);
+        let arc_ck = Arc::new(ck);
+        if self.alpn_cache.len() > 128 {
+            self.alpn_cache.clear();
+        }
+        self.alpn_cache.insert(cache_key, Arc::clone(&arc_ck));
+        Some(arc_ck)
+    }
+}
+
+impl ResolvesServerCert for DynamicTlsCertResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let offers_acme_alpn = client_hello
+            .alpn()
+            .is_some_and(|mut it| it.any(|proto| proto == b"acme-tls/1"));
+        if offers_acme_alpn {
+            if let (Some(sni), Some(db)) = (client_hello.server_name(), self.db.read().clone()) {
+                let now_ms = current_ms();
+                if let Some(ch) = db.find_acme_tls_alpn01_challenge(sni, now_ms) {
+                    if let Some(acme_ck) = self.build_or_get_acme_alpn_cert(sni, ch.sha256_digest) {
+                        return Some(acme_ck);
+                    }
+                }
+            }
+        }
+        Some(Arc::clone(&self.active_cert.read()))
+    }
+}
+
+/// Builds a hot-reloadable `rustls::ServerConfig` backed by `DynamicTlsCertResolver` with
+/// `h2`, `http/1.1`, and RFC 8737 `acme-tls/1` ALPN support on port `443`.
+#[allow(deprecated)]
+pub fn build_dynamic_rustls_server_config(
+    resolver: Arc<DynamicTlsCertResolver>,
+    enable_acme_alpn: bool,
+) -> anyhow::Result<Arc<rustls::ServerConfig>> {
+    ensure_rustls_crypto_provider();
+    let ring_provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = rustls::ServerConfig::builder_with_provider(ring_provider)
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_cert_resolver(resolver);
+    cfg.alpn_protocols = if enable_acme_alpn {
+        vec![
+            b"h2".to_vec(),
+            b"http/1.1".to_vec(),
+            b"acme-tls/1".to_vec(),
+        ]
+    } else {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    };
+    Ok(Arc::new(cfg))
+}
 
 /// Builds a `rustls` TLS 1.3 (+1.2 fallback) `ServerConfig` with `h2` & `http/1.1` ALPN.
 /// When `require_client_mtls == true`, connections without a valid `PlatformRootCa`-signed
@@ -459,7 +648,7 @@ pub struct PfsEnvelopeState {
     pub platform: String,
     pub node_id: u64,
     pub node_ed25519_pubkey: [u8; 32],
-    pub node_x509_blake3: [u8; 32],
+    pub node_x509_blake3: Arc<RwLock<[u8; 32]>>,
     pub bft: Arc<MysticetiNode>,
     keyring: Arc<RotatingRamTicketKeyring>,
     peer_ticket_pubkeys: Arc<DashMap<u64, CachedPeerTicketPubkey>>,
@@ -477,7 +666,9 @@ impl PfsEnvelopeState {
         bft: Arc<MysticetiNode>,
         require_encrypted_payloads: Arc<AtomicBool>,
     ) -> Self {
-        let node_x509_blake3 = *blake3::hash(identity.cert_pem.as_bytes()).as_bytes();
+        let node_x509_blake3 = Arc::new(RwLock::new(
+            *blake3::hash(identity.cert_pem.as_bytes()).as_bytes(),
+        ));
         let mut http_builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_millis(600))
             .timeout(Duration::from_millis(900));
@@ -498,6 +689,14 @@ impl PfsEnvelopeState {
             require_encrypted_payloads,
             nonce_seq: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    pub fn current_node_x509_blake3(&self) -> [u8; 32] {
+        *self.node_x509_blake3.read()
+    }
+
+    pub fn set_node_x509_blake3(&self, digest: [u8; 32]) {
+        *self.node_x509_blake3.write() = digest;
     }
 
     /// Forces an immediate RAM-only `X25519` ticket epoch rotation (retaining `[current, prev]`
@@ -871,6 +1070,7 @@ async fn handle_pfs_handshake(st: PfsEnvelopeState, req: HandshakeRequest) -> Re
             .into_response();
     };
 
+    let x509_digest = st.current_node_x509_blake3();
     let proof_msg = canonical_pki_handshake_proof_bytes(
         &st.platform,
         st.node_id,
@@ -879,7 +1079,7 @@ async fn handle_pfs_handshake(st: PfsEnvelopeState, req: HandshakeRequest) -> Re
         &session_id,
         &req.client_nonce,
         expires_at_ms,
-        &st.node_x509_blake3,
+        &x509_digest,
     );
     let sig = st.bft.sign_node_proof(&proof_msg);
 
@@ -893,7 +1093,7 @@ async fn handle_pfs_handshake(st: PfsEnvelopeState, req: HandshakeRequest) -> Re
             session_ticket_hex: ticket_hex,
             node_id: st.node_id,
             node_ed25519_pubkey_hex: hex::encode(st.node_ed25519_pubkey),
-            node_x509_blake3_hex: hex::encode(st.node_x509_blake3),
+            node_x509_blake3_hex: hex::encode(x509_digest),
             node_signature_hex: hex::encode(sig),
         }),
     )
@@ -933,7 +1133,8 @@ pub async fn envelope_encryption_middleware(
                 | "/schema/contract.json"
                 | "/auth/v1/pki/handshake"
                 | "/auth/v1/pki/node-ticket-key"
-        ) || req.method() == axum::http::Method::OPTIONS;
+        ) || path.starts_with("/.well-known/acme-challenge/")
+            || req.method() == axum::http::Method::OPTIONS;
         if !exempt && st.require_encrypted_payloads.load(Ordering::Acquire) {
             return (
                 StatusCode::FORBIDDEN,

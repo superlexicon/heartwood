@@ -3,8 +3,8 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
@@ -28,6 +28,9 @@ pub const HDR_ENC_QUERY: &str = "x-hw-enc-query";
 pub const HDR_ENVELOPE_SSE: &str = "x-hw-envelope-sse";
 pub const HDR_POW_CHALLENGE: &str = "x-hw-pow-challenge";
 pub const HDR_POW_SOLUTION: &str = "x-hw-pow-solution";
+pub const HDR_TOPOLOGY_EPOCH: &str = "x-hw-topology-epoch";
+pub const HDR_NODE_LOAD_PCT: &str = "x-hw-node-load-pct";
+pub const HDR_NODE_DRAINING: &str = "x-hw-node-draining";
 const BFT_NODE_SIGN_DOMAIN: &[u8] = b"HEARTWOOD-MYSTICETI-BFT-V3:";
 const MAX_CLIENT_POW_BITS: u8 = 20;
 
@@ -207,9 +210,31 @@ impl PfsSessionKeys {
     }
 }
 
-/// Multi-node PFS HTTPS transport that load-balances across all 5+ validators, automatically
-/// fails over if any cloud provider / validator goes offline, and threads `x-hw-min-lsn`
-/// for Read-Your-Own-Writes causal consistency across nodes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EndpointLoadTelemetry {
+    pub load_pct: u8,
+    pub ewma_rtt_us: u64,
+    pub draining: bool,
+    pub is_elastic_replica: bool,
+    pub cooldown_until_ms: u64,
+}
+
+impl Default for EndpointLoadTelemetry {
+    fn default() -> Self {
+        Self {
+            load_pct: 0,
+            ewma_rtt_us: 1_000,
+            draining: false,
+            is_elastic_replica: false,
+            cooldown_until_ms: 0,
+        }
+    }
+}
+
+/// Multi-node PFS HTTPS transport that load-balances across all `5 + K` validators & Elastic
+/// Replicas using zero-polling `x-hw-topology-epoch` auto-discovery and Power-of-Two-Choices
+/// (P2C) server-load + EWMA-RTT routing, automatically failing over in `0 ms` if any node goes
+/// offline and threading `x-hw-min-lsn` for Read-Your-Own-Writes causal consistency.
 pub struct PfsClusterTransport {
     pub platform: String,
     pub endpoints: Vec<String>,
@@ -218,6 +243,11 @@ pub struct PfsClusterTransport {
     pub http: reqwest::Client,
     elastic_endpoints: RwLock<Vec<String>>,
     elastic_pubkeys: RwLock<BTreeMap<u64, [u8; 32]>>,
+    endpoint_telemetry: DashMap<String, EndpointLoadTelemetry>,
+    known_topology_epoch: AtomicU64,
+    observed_remote_epoch: AtomicU64,
+    force_refresh_flag: AtomicBool,
+    refresh_in_progress: AtomicBool,
     session: RwLock<Arc<PfsSessionKeys>>,
     endpoint_sessions: DashMap<String, Arc<PfsSessionKeys>>,
     rr_cursor: AtomicUsize,
@@ -268,6 +298,10 @@ impl PfsClusterTransport {
         let keys_arc = Arc::new(keys);
         let endpoint_sessions = DashMap::new();
         endpoint_sessions.insert(first_ep, Arc::clone(&keys_arc));
+        let endpoint_telemetry = DashMap::new();
+        for ep in &endpoints {
+            endpoint_telemetry.insert(ep.clone(), EndpointLoadTelemetry::default());
+        }
 
         Ok(Arc::new(Self {
             platform,
@@ -277,6 +311,11 @@ impl PfsClusterTransport {
             http,
             elastic_endpoints: RwLock::new(Vec::new()),
             elastic_pubkeys: RwLock::new(BTreeMap::new()),
+            endpoint_telemetry,
+            known_topology_epoch: AtomicU64::new(0),
+            observed_remote_epoch: AtomicU64::new(0),
+            force_refresh_flag: AtomicBool::new(false),
+            refresh_in_progress: AtomicBool::new(false),
             session: RwLock::new(keys_arc),
             endpoint_sessions,
             rr_cursor: AtomicUsize::new(0),
@@ -361,22 +400,246 @@ impl PfsClusterTransport {
                 }
                 cert.verify(&self.platform, &core_peers, quorum_size, now_ms)?;
                 let pk = cert.decode_replica_pubkey()?;
+                let is_ready = item
+                    .get("ready_telemetry")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                if !is_ready {
+                    continue;
+                }
+                let r_load = item
+                    .get("load_pct")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+                    .min(100) as u8;
                 new_eps.push(https_addr.to_string());
                 new_pks.insert(rid, pk);
+                self.endpoint_telemetry
+                    .entry(https_addr.to_string())
+                    .and_modify(|m| {
+                        m.load_pct = r_load;
+                        m.draining = false;
+                        m.is_elastic_replica = true;
+                    })
+                    .or_insert(EndpointLoadTelemetry {
+                        load_pct: r_load,
+                        ewma_rtt_us: 1_000,
+                        draining: false,
+                        is_elastic_replica: true,
+                        cooldown_until_ms: 0,
+                    });
             }
         }
 
-        // Evict cached PFS sessions for any retired/scaled-down elastic replica endpoints
+        if let Some(loads_obj) = discovery_resp
+            .get("endpoint_loads")
+            .and_then(|v| v.as_object())
+        {
+            for (ep_url, v) in loads_obj {
+                if let Some(pct) = v.as_u64() {
+                    let is_el = !self.endpoints.contains(ep_url);
+                    self.endpoint_telemetry
+                        .entry(ep_url.clone())
+                        .and_modify(|m| {
+                            m.load_pct = pct.min(100) as u8;
+                            m.is_elastic_replica = is_el;
+                        })
+                        .or_insert(EndpointLoadTelemetry {
+                            load_pct: pct.min(100) as u8,
+                            ewma_rtt_us: 1_000,
+                            draining: false,
+                            is_elastic_replica: is_el,
+                            cooldown_until_ms: 0,
+                        });
+                }
+            }
+        }
+
+        if let Some(ep_epoch) = discovery_resp
+            .get("topology_epoch")
+            .and_then(|v| v.as_u64())
+        {
+            self.known_topology_epoch.store(ep_epoch, Ordering::Release);
+            self.observed_remote_epoch
+                .fetch_max(ep_epoch, Ordering::AcqRel);
+        }
+
+        // Evict cached PFS sessions & telemetry for any retired/scaled-down elastic replica endpoints
         let prev_eps = self.elastic_endpoints.read().clone();
         for old_ep in prev_eps {
             if !new_eps.contains(&old_ep) && !self.endpoints.contains(&old_ep) {
                 self.endpoint_sessions.remove(&old_ep);
+                self.endpoint_telemetry.remove(&old_ep);
             }
         }
 
         *self.elastic_pubkeys.write() = new_pks;
         *self.elastic_endpoints.write() = new_eps;
         Ok(self.active_endpoints())
+    }
+
+    pub fn known_topology_epoch(&self) -> u64 {
+        self.known_topology_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn endpoint_telemetry_snapshot(&self) -> BTreeMap<String, EndpointLoadTelemetry> {
+        let mut out = BTreeMap::new();
+        for entry in self.endpoint_telemetry.iter() {
+            out.insert(entry.key().clone(), entry.value().clone());
+        }
+        out
+    }
+
+    fn endpoint_penalty_score(&self, ep: &str, prefer_elastic_for_reads: bool, has_elastic: bool) -> u64 {
+        let m = self
+            .endpoint_telemetry
+            .get(ep)
+            .map(|r| r.value().clone())
+            .unwrap_or_default();
+        let load_cost = (m.load_pct as u64) * 1_000;
+        let rtt_cost = (m.ewma_rtt_us / 50).min(15_000);
+        let role_bias = if prefer_elastic_for_reads && has_elastic && !m.is_elastic_replica {
+            8_000
+        } else {
+            0
+        };
+        load_cost + rtt_cost + role_bias
+    }
+
+    /// Power-of-Two-Choices (P2C) load- and EWMA-RTT-weighted candidate ordering across `5 + K`
+    /// healthy endpoints, placing draining or cooled-down nodes strictly at the failover tail!
+    fn ordered_candidate_endpoints(&self, prefer_elastic_for_reads: bool) -> Vec<String> {
+        let all = self.active_endpoints();
+        if all.len() <= 1 {
+            return all;
+        }
+        let now = current_ms();
+        let mut healthy = Vec::with_capacity(all.len());
+        let mut fallback = Vec::new();
+        let mut has_healthy_elastic = false;
+
+        for ep in all {
+            let m = self
+                .endpoint_telemetry
+                .get(&ep)
+                .map(|r| r.value().clone())
+                .unwrap_or_default();
+            if !m.draining && now >= m.cooldown_until_ms {
+                if m.is_elastic_replica {
+                    has_healthy_elastic = true;
+                }
+                healthy.push(ep);
+            } else {
+                fallback.push(ep);
+            }
+        }
+
+        if healthy.len() >= 2 {
+            let tick = self.rr_cursor.fetch_add(1, Ordering::Relaxed);
+            let h_len = healthy.len();
+            let idx_a = tick % h_len;
+            let stride = 1 + ((tick / h_len) % (h_len - 1));
+            let idx_b = (idx_a + stride) % h_len;
+
+            let score_a = self.endpoint_penalty_score(
+                &healthy[idx_a],
+                prefer_elastic_for_reads,
+                has_healthy_elastic,
+            );
+            let score_b = self.endpoint_penalty_score(
+                &healthy[idx_b],
+                prefer_elastic_for_reads,
+                has_healthy_elastic,
+            );
+            let (win_idx, runner_idx) = if score_a <= score_b {
+                (idx_a, idx_b)
+            } else {
+                (idx_b, idx_a)
+            };
+
+            let winner = healthy[win_idx].clone();
+            let runner = healthy[runner_idx].clone();
+            let mut rest: Vec<String> = healthy
+                .into_iter()
+                .enumerate()
+                .filter(|(i, _)| *i != win_idx && *i != runner_idx)
+                .map(|(_, ep)| ep)
+                .collect();
+            rest.sort_by_key(|ep| {
+                self.endpoint_penalty_score(ep, prefer_elastic_for_reads, has_healthy_elastic)
+            });
+
+            let mut ordered = Vec::with_capacity(2 + rest.len() + fallback.len());
+            ordered.push(winner);
+            ordered.push(runner);
+            ordered.extend(rest);
+            ordered.extend(fallback);
+            return ordered;
+        }
+
+        healthy.extend(fallback);
+        healthy
+    }
+
+    fn record_endpoint_failure(&self, base: &str) {
+        let until = current_ms() + 1_500;
+        let is_el = !self.endpoints.contains(&base.to_string());
+        self.endpoint_telemetry
+            .entry(base.to_string())
+            .and_modify(|m| {
+                m.cooldown_until_ms = until;
+            })
+            .or_insert(EndpointLoadTelemetry {
+                cooldown_until_ms: until,
+                is_elastic_replica: is_el,
+                ..EndpointLoadTelemetry::default()
+            });
+    }
+
+    /// Zero-polling topology auto-refresh: triggered automatically whenever any server response
+    /// piggybacks a newer `x-hw-topology-epoch` or `x-hw-node-draining: 1`!
+    async fn maybe_auto_refresh_topology(&self) {
+        let forced = self.force_refresh_flag.swap(false, Ordering::AcqRel);
+        let obs = self.observed_remote_epoch.load(Ordering::Acquire);
+        let known = self.known_topology_epoch.load(Ordering::Acquire);
+        if !forced && obs <= known {
+            return;
+        }
+        if self
+            .refresh_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+
+        // Fetch `/auth/v1/cluster/endpoints` directly from one of the pinned Core Validators
+        for core_ep in &self.endpoints {
+            let Ok(sess) = self.ensure_endpoint_session(core_ep).await else {
+                continue;
+            };
+            if let Ok((status, bytes)) = self
+                .send_once_to_endpoint(
+                    core_ep,
+                    &sess,
+                    &Method::GET,
+                    "/auth/v1/cluster/endpoints",
+                    None,
+                    &[],
+                    None,
+                    b"",
+                )
+                .await
+            {
+                if (200..300).contains(&status) {
+                    if let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        let _ = self.sync_verified_elastic_endpoints(&json_val);
+                        break;
+                    }
+                }
+            }
+        }
+        self.refresh_in_progress.store(false, Ordering::Release);
     }
 
     pub fn current_session(&self) -> Arc<PfsSessionKeys> {
@@ -471,7 +734,9 @@ impl PfsClusterTransport {
             rb = rb.body(ct_body);
         }
 
+        let t0 = Instant::now();
         let resp = rb.send().await?;
+        let rtt_us = (t0.elapsed().as_micros() as u64).max(1);
         let status = resp.status().as_u16();
         if let Some(lsn_hdr) = resp
             .headers()
@@ -482,6 +747,48 @@ impl PfsClusterTransport {
         {
             self.observe_lsn(lsn_hdr);
         }
+
+        // Inspect piggybacked topology epoch, server load %, and graceful drain hints!
+        let remote_topo = resp
+            .headers()
+            .get(HDR_TOPOLOGY_EPOCH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok());
+        let remote_load = resp
+            .headers()
+            .get(HDR_NODE_LOAD_PCT)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u8>().ok());
+        let remote_draining = resp
+            .headers()
+            .get(HDR_NODE_DRAINING)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.trim() == "1");
+        if let Some(ep) = remote_topo {
+            self.observed_remote_epoch.fetch_max(ep, Ordering::AcqRel);
+        }
+        if remote_draining {
+            self.force_refresh_flag.store(true, Ordering::Release);
+        }
+        let is_el = !self.endpoints.contains(&base.to_string());
+        self.endpoint_telemetry
+            .entry(base.to_string())
+            .and_modify(|m| {
+                m.ewma_rtt_us = (m.ewma_rtt_us.saturating_mul(3) + rtt_us) / 4;
+                if let Some(lp) = remote_load {
+                    m.load_pct = lp.min(100);
+                }
+                m.draining = remote_draining;
+                m.is_elastic_replica = is_el;
+                m.cooldown_until_ms = 0;
+            })
+            .or_insert(EndpointLoadTelemetry {
+                load_pct: remote_load.unwrap_or(0).min(100),
+                ewma_rtt_us: rtt_us,
+                draining: remote_draining,
+                is_elastic_replica: is_el,
+                cooldown_until_ms: 0,
+            });
         let resp_nonce_opt = resp
             .headers()
             .get(HDR_ENVELOPE_NONCE)
@@ -576,16 +883,18 @@ impl PfsClusterTransport {
         header_signer: Option<&(dyn Fn(&str) -> Vec<(String, String)> + Send + Sync)>,
         plaintext_body: &[u8],
     ) -> Result<(u16, Vec<u8>, String), String> {
-        let active_eps = self.active_endpoints();
-        let start_idx = self.rr_cursor.fetch_add(1, Ordering::Relaxed);
-        let n_ep = active_eps.len();
+        if path != "/auth/v1/cluster/endpoints" {
+            self.maybe_auto_refresh_topology().await;
+        }
+        let prefer_elastic = method == Method::GET;
+        let ordered_eps = self.ordered_candidate_endpoints(prefer_elastic);
         let mut last_net_err = String::new();
 
-        for offset in 0..n_ep {
-            let base = &active_eps[(start_idx + offset) % n_ep];
+        for base in &ordered_eps {
             let sess = match self.ensure_endpoint_session(base).await {
                 Ok(s) => s,
                 Err(e) => {
+                    self.record_endpoint_failure(base);
                     last_net_err = e;
                     continue;
                 }
@@ -628,6 +937,7 @@ impl PfsClusterTransport {
                 }
                 Ok((status, dec)) => return Ok((status, dec, base.clone())),
                 Err(e) => {
+                    self.record_endpoint_failure(base);
                     last_net_err = format!("{base}: {e}");
                     continue;
                 }
@@ -635,7 +945,7 @@ impl PfsClusterTransport {
         }
         Err(format!(
             "All {} Heartwood endpoints unreachable ({last_net_err})",
-            self.endpoints.len()
+            ordered_eps.len()
         ))
     }
 
@@ -716,17 +1026,16 @@ impl PfsClusterTransport {
         extra_headers: &[(String, String)],
         header_signer: Option<&(dyn Fn(&str) -> Vec<(String, String)> + Send + Sync)>,
     ) -> Result<(reqwest::Response, Arc<PfsSessionKeys>, String), String> {
-        let active_eps = self.active_endpoints();
-        let start_idx = self.rr_cursor.fetch_add(1, Ordering::Relaxed);
-        let n_ep = active_eps.len();
+        self.maybe_auto_refresh_topology().await;
+        let ordered_eps = self.ordered_candidate_endpoints(true);
         let min_lsn = self.causal_lsn();
         let mut last_err = String::new();
 
-        for offset in 0..n_ep {
-            let base = &active_eps[(start_idx + offset) % n_ep];
+        for base in &ordered_eps {
             let sess = match self.ensure_endpoint_session(base).await {
                 Ok(s) => s,
                 Err(e) => {
+                    self.record_endpoint_failure(base);
                     last_err = e;
                     continue;
                 }
@@ -773,6 +1082,7 @@ impl PfsClusterTransport {
                     return Ok((resp, Arc::clone(&sess), base.clone()));
                 }
                 Err(e) => {
+                    self.record_endpoint_failure(base);
                     last_err = format!("{base}: {e}");
                 }
             }

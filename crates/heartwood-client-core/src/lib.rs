@@ -11,7 +11,7 @@ pub use ffi::{
     hw_core_free_string, hw_core_generate_key32_hex, hw_core_invoke_json, invoke_core_json_async,
     invoke_core_json_blocking,
 };
-pub use pfs::PfsClusterTransport;
+pub use pfs::{EndpointLoadTelemetry, PfsClusterTransport};
 pub use vault::{
     CLIENT_VAULT_PREFIX, DecryptedSseEventDto, RECOVERY_KIT_PREFIX, SealedDeviceVaultPayload,
     ZeroizingSeed32, seal_device_vault, unseal_device_vault, wipe_bytes,

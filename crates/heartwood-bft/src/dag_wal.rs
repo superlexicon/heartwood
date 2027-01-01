@@ -69,11 +69,12 @@ pub struct PeerNode {
     pub failure_domain: String,
 }
 
-/// Local `Ed25519` vertex signing keypair powered by `ring`.
+/// Local `Ed25519` vertex signing keypair powered by `ring` (+ birational `mlock` `X25519` key).
 pub struct NodeSigningIdentity {
     node_id: u64,
     keypair: Ed25519KeyPair,
     pubkey: [u8; 32],
+    x25519_secret: heartwood_wal::LockedSecret32,
 }
 
 impl NodeSigningIdentity {
@@ -82,10 +83,17 @@ impl NodeSigningIdentity {
             .map_err(|e| ConsensusError::Serialization(format!("Invalid Ed25519 seed: {e}")))?;
         let mut pubkey = [0u8; 32];
         pubkey.copy_from_slice(keypair.public_key().as_ref());
+        let sha512 = ring::digest::digest(&ring::digest::SHA512, seed);
+        let mut clamped = [0u8; 32];
+        clamped.copy_from_slice(&sha512.as_ref()[0..32]);
+        clamped[0] &= 248;
+        clamped[31] = (clamped[31] & 127) | 64;
+        let x25519_secret = heartwood_wal::LockedSecret32::from_mut_and_wipe(&mut clamped);
         Ok(Self {
             node_id,
             keypair,
             pubkey,
+            x25519_secret,
         })
     }
 
@@ -149,6 +157,10 @@ impl NodeSigningIdentity {
 
     pub fn public_key_bytes(&self) -> [u8; 32] {
         self.pubkey
+    }
+
+    pub fn x25519_secret_bytes(&self) -> [u8; 32] {
+        *self.x25519_secret.as_bytes()
     }
 
     pub fn sign_digest(&self, digest: &[u8; 32]) -> Vec<u8> {

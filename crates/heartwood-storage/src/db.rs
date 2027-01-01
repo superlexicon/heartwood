@@ -8,14 +8,15 @@ use std::time::Duration;
 use heartwood_blobs::{BlobPinRecord, BlobVault, BlobVaultError};
 use heartwood_btree::{BPlusTree, BTreeError, Value, encode_sortable_key};
 use heartwood_sql::{
-    AlterTableStmt, Catalog, QueryResultSet, SPACE_ADMIN_ACCOUNTS, SPACE_ADMIN_ROLES,
-    SPACE_AUTOSCALE_STATE, SPACE_BLOB_MANIFESTS, SPACE_CATALOG_HISTORY, SPACE_DECRYPTION_AUDIT,
-    SPACE_E2EE_SCOPE_GRANTS, SPACE_FROZEN_PRINCIPALS, SPACE_GOVERNANCE_POLICY,
-    SPACE_HISTORY_ARCHIVES, SPACE_NODE_TELEMETRY, SPACE_ROLLBACK_AUDIT, SPACE_SECURITY_THREATS,
-    SPACE_TX_IDEMPOTENCY, SPACE_TX_IDEMPOTENCY_EXPIRY, SqlError, SqlExecutor, SqlParams,
-    Statement, TableSchema, coerce_to_column_type, default_placeholder_for_type,
-    format_pk_string, history_json_to_typed_value, insert_into_index, json_to_sql_value,
-    parse_standalone_expr, row_to_redacted_json,
+    AlterTableStmt, Catalog, QueryResultSet, SPACE_ACME_CHALLENGES, SPACE_ADMIN_ACCOUNTS,
+    SPACE_ADMIN_ROLES, SPACE_AUTOSCALE_STATE, SPACE_BLOB_MANIFESTS, SPACE_CATALOG_HISTORY,
+    SPACE_DECRYPTION_AUDIT, SPACE_E2EE_SCOPE_GRANTS, SPACE_FROZEN_PRINCIPALS,
+    SPACE_GOVERNANCE_POLICY, SPACE_HISTORY_ARCHIVES, SPACE_NODE_TELEMETRY, SPACE_ROLLBACK_AUDIT,
+    SPACE_SECURITY_THREATS, SPACE_TLS_CERTIFICATES, SPACE_TX_IDEMPOTENCY,
+    SPACE_TX_IDEMPOTENCY_EXPIRY, SqlError, SqlExecutor, SqlParams, Statement, TableSchema,
+    coerce_to_column_type, default_placeholder_for_type, format_pk_string,
+    history_json_to_typed_value, insert_into_index, json_to_sql_value, parse_standalone_expr,
+    row_to_redacted_json,
 };
 use heartwood_wal::{
     PageSource, SavepointOverlay, SnapshotChunkManifest, SnapshotStagingImporter, SnapshotView,
@@ -28,10 +29,12 @@ use tokio::sync::{broadcast, watch};
 use tokio_stream::Stream;
 
 use crate::events::{
-    AutoscaleAction, AutoscaleLeaseRecord, ChangeEvent, CmdOutcome, CmdPayload,
-    HistoryArchiveSegment, NodeLoadSample, PersistedAutoscaleState, RejectCode, SourceKind,
-    StateMachineCmd, ThreatEnforcementAction, ValidatorThreatObservation,
-    canonical_node_telemetry_proof_bytes,
+    AcmeChallengeKind, AcmeChallengeRecord, AutoscaleAction, AutoscaleLeaseRecord, ChangeEvent,
+    CmdOutcome, CmdPayload, HistoryArchiveSegment, NodeLoadSample, PersistedAutoscaleState,
+    PersistedClusterTlsBundle, RejectCode, SourceKind, StateMachineCmd, ThreatEnforcementAction,
+    ValidatorThreatObservation, canonical_acme_challenge_proof_bytes,
+    canonical_acme_dns_ready_proof_bytes, canonical_acme_remove_proof_bytes,
+    canonical_cluster_tls_bundle_proof_bytes, canonical_node_telemetry_proof_bytes,
 };
 
 const SPACE_NOSQL_EVENTS: u32 = 5;
@@ -728,6 +731,63 @@ impl HeartwoodDatabase {
             .ok()
             .flatten()
             .and_then(|raw| bincode::deserialize::<PersistedAutoscaleState>(&raw).ok())
+    }
+
+    /// Subscribes to committed LSN advances (`apply_cmd` & `finalize_chunked_import`).
+    pub fn subscribe_applied_lsn(&self) -> watch::Receiver<u64> {
+        self.lsn_rx.clone()
+    }
+
+    /// Lists all active (non-expired) ACME challenges in `SPACE_ACME_CHALLENGES`.
+    pub fn active_acme_challenges(&self, now_ms: u64) -> Vec<AcmeChallengeRecord> {
+        let snap = self.storage.latest_snapshot();
+        let tree = BPlusTree::new(SPACE_ACME_CHALLENGES);
+        let Ok(rows) = tree.range_scan(&*snap, None, None, None) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (_, raw) in rows {
+            if let Ok(rec) = bincode::deserialize::<AcmeChallengeRecord>(&raw) {
+                if rec.is_active_at(now_ms) {
+                    out.push(rec);
+                }
+            }
+        }
+        out
+    }
+
+    /// Looks up an active `HTTP-01` ACME challenge matching `token`.
+    pub fn find_acme_http01_challenge(&self, token: &str, now_ms: u64) -> Option<AcmeChallengeRecord> {
+        self.active_acme_challenges(now_ms)
+            .into_iter()
+            .find(|c| c.token == token)
+    }
+
+    /// Looks up the freshest active `TLS-ALPN-01` ACME challenge matching `sni_domain` (case-insensitive).
+    pub fn find_acme_tls_alpn01_challenge(
+        &self,
+        sni_domain: &str,
+        now_ms: u64,
+    ) -> Option<AcmeChallengeRecord> {
+        let needle = sni_domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        self.active_acme_challenges(now_ms)
+            .into_iter()
+            .filter(|c| {
+                c.kind == AcmeChallengeKind::TlsAlpn01
+                    && c.domain.trim_end_matches('.').eq_ignore_ascii_case(&needle)
+            })
+            .max_by_key(|c| c.expires_at_ms)
+    }
+
+    /// Reads the latest `X25519`-sealed cluster WebPKI TLS certificate bundle from `SPACE_TLS_CERTIFICATES`.
+    pub fn latest_cluster_tls_bundle(&self) -> Option<PersistedClusterTlsBundle> {
+        let snap = self.storage.latest_snapshot();
+        let tree = BPlusTree::new(SPACE_TLS_CERTIFICATES);
+        let root_key = encode_sortable_key(&[Value::Text("active_cluster_tls_v1".into())]);
+        tree.get(&*snap, None, &root_key)
+            .ok()
+            .flatten()
+            .and_then(|raw| bincode::deserialize::<PersistedClusterTlsBundle>(&raw).ok())
     }
 
     /// Lists the latest persisted load telemetry row for every reporting Core Validator and Elastic Replica.
@@ -4493,6 +4553,212 @@ impl HeartwoodDatabase {
                     Vec::new(),
                 ))
             }
+            CmdPayload::UpsertAcmeChallenge {
+                record,
+                validator_sig,
+            } => {
+                let Some(verifier) = self.rollback_cert_verifier() else {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::Unauthorized,
+                        message: "Validator signature verifier not configured".into(),
+                    });
+                };
+                let proof = canonical_acme_challenge_proof_bytes(record);
+                verifier
+                    .verify_node_autoscale_signature(
+                        record.proposer_node_id,
+                        None,
+                        &proof,
+                        validator_sig,
+                    )
+                    .map_err(|message| CmdOutcome::Rejected {
+                        code: RejectCode::Unauthorized,
+                        message,
+                    })?;
+                let hlc_ms = hlc_ts >> 16;
+                let wave_now_ms = if hlc_ms > 0 {
+                    hlc_ms
+                } else {
+                    record.expires_at_ms.saturating_sub(1)
+                };
+                let tree = BPlusTree::new(SPACE_ACME_CHALLENGES);
+                let _ = tree.ensure_initialized(&self.storage, overlay);
+                if let Ok(rows) = tree.range_scan(&self.storage, Some(overlay), None, None) {
+                    for (k, raw) in rows {
+                        let expired = bincode::deserialize::<AcmeChallengeRecord>(&raw)
+                            .map(|r| !r.is_active_at(wave_now_ms))
+                            .unwrap_or(true);
+                        if expired {
+                            let _ = tree.delete(&self.storage, overlay, &k);
+                        }
+                    }
+                }
+                let key = encode_sortable_key(&[Value::Text(record.challenge_id.clone())]);
+                let _ = tree.insert(
+                    &self.storage,
+                    overlay,
+                    &key,
+                    &bincode::serialize(record).unwrap_or_default(),
+                    true,
+                );
+                let cur_epoch = self
+                    .latest_cluster_tls_bundle()
+                    .map(|b| b.bundle_epoch)
+                    .unwrap_or(0);
+                Ok((
+                    CmdOutcome::AcmeTlsUpdated {
+                        lsn,
+                        bundle_epoch: cur_epoch,
+                    },
+                    Vec::new(),
+                    Vec::new(),
+                ))
+            }
+            CmdPayload::MarkAcmeDnsChallengeReady {
+                challenge_id,
+                publisher_node_id,
+                validator_sig,
+            } => {
+                let Some(verifier) = self.rollback_cert_verifier() else {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::Unauthorized,
+                        message: "Validator signature verifier not configured".into(),
+                    });
+                };
+                let proof = canonical_acme_dns_ready_proof_bytes(challenge_id, *publisher_node_id);
+                verifier
+                    .verify_node_autoscale_signature(*publisher_node_id, None, &proof, validator_sig)
+                    .map_err(|message| CmdOutcome::Rejected {
+                        code: RejectCode::Unauthorized,
+                        message,
+                    })?;
+                let tree = BPlusTree::new(SPACE_ACME_CHALLENGES);
+                let _ = tree.ensure_initialized(&self.storage, overlay);
+                let key = encode_sortable_key(&[Value::Text(challenge_id.clone())]);
+                let Some(mut rec) = tree
+                    .get(&self.storage, Some(overlay), &key)
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| bincode::deserialize::<AcmeChallengeRecord>(&raw).ok())
+                else {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::NotFound,
+                        message: format!("Unknown ACME challenge '{challenge_id}'"),
+                    });
+                };
+                rec.dns_published_by_node = Some(*publisher_node_id);
+                let _ = tree.insert(
+                    &self.storage,
+                    overlay,
+                    &key,
+                    &bincode::serialize(&rec).unwrap_or_default(),
+                    true,
+                );
+                let cur_epoch = self
+                    .latest_cluster_tls_bundle()
+                    .map(|b| b.bundle_epoch)
+                    .unwrap_or(0);
+                Ok((
+                    CmdOutcome::AcmeTlsUpdated {
+                        lsn,
+                        bundle_epoch: cur_epoch,
+                    },
+                    Vec::new(),
+                    Vec::new(),
+                ))
+            }
+            CmdPayload::RemoveAcmeChallenge {
+                challenge_id,
+                validator_node_id,
+                validator_sig,
+            } => {
+                let Some(verifier) = self.rollback_cert_verifier() else {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::Unauthorized,
+                        message: "Validator signature verifier not configured".into(),
+                    });
+                };
+                let proof = canonical_acme_remove_proof_bytes(challenge_id, *validator_node_id);
+                verifier
+                    .verify_node_autoscale_signature(*validator_node_id, None, &proof, validator_sig)
+                    .map_err(|message| CmdOutcome::Rejected {
+                        code: RejectCode::Unauthorized,
+                        message,
+                    })?;
+                let tree = BPlusTree::new(SPACE_ACME_CHALLENGES);
+                let _ = tree.ensure_initialized(&self.storage, overlay);
+                let key = encode_sortable_key(&[Value::Text(challenge_id.clone())]);
+                let _ = tree.delete(&self.storage, overlay, &key);
+                let cur_epoch = self
+                    .latest_cluster_tls_bundle()
+                    .map(|b| b.bundle_epoch)
+                    .unwrap_or(0);
+                Ok((
+                    CmdOutcome::AcmeTlsUpdated {
+                        lsn,
+                        bundle_epoch: cur_epoch,
+                    },
+                    Vec::new(),
+                    Vec::new(),
+                ))
+            }
+            CmdPayload::UpsertClusterTlsBundle {
+                bundle,
+                validator_sig,
+            } => {
+                let Some(verifier) = self.rollback_cert_verifier() else {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::Unauthorized,
+                        message: "Validator signature verifier not configured".into(),
+                    });
+                };
+                let proof = canonical_cluster_tls_bundle_proof_bytes(bundle);
+                verifier
+                    .verify_node_autoscale_signature(
+                        bundle.issued_by_node_id,
+                        None,
+                        &proof,
+                        validator_sig,
+                    )
+                    .map_err(|message| CmdOutcome::Rejected {
+                        code: RejectCode::Unauthorized,
+                        message,
+                    })?;
+                let tree = BPlusTree::new(SPACE_TLS_CERTIFICATES);
+                let _ = tree.ensure_initialized(&self.storage, overlay);
+                let root_key = encode_sortable_key(&[Value::Text("active_cluster_tls_v1".into())]);
+                let prev_epoch = tree
+                    .get(&self.storage, Some(overlay), &root_key)
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| bincode::deserialize::<PersistedClusterTlsBundle>(&raw).ok())
+                    .map(|b| b.bundle_epoch)
+                    .unwrap_or(0);
+                if bundle.bundle_epoch <= prev_epoch {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::WriteConflict,
+                        message: format!(
+                            "Stale TLS bundle_epoch {} <= active bundle_epoch {}",
+                            bundle.bundle_epoch, prev_epoch
+                        ),
+                    });
+                }
+                let _ = tree.insert(
+                    &self.storage,
+                    overlay,
+                    &root_key,
+                    &bincode::serialize(bundle).unwrap_or_default(),
+                    true,
+                );
+                Ok((
+                    CmdOutcome::AcmeTlsUpdated {
+                        lsn,
+                        bundle_epoch: bundle.bundle_epoch,
+                    },
+                    Vec::new(),
+                    Vec::new(),
+                ))
+            }
         }
     }
 
@@ -5119,6 +5385,17 @@ fn decode_idempotency_record(raw: &[u8]) -> Result<(u64, CmdOutcome), HeartwoodD
     }
 }
 
+#[inline]
+fn ttl_ms_to_hlc_delta(wave_hlc_ts: u64, ttl_ms: u64) -> u64 {
+    // Live Mysticeti-BFT waves pack 48-bit physical Unix ms into the upper bits (`physical_ms << 16`),
+    // whereas standalone storage unit tests may pass synthetic unpacked millisecond counters (`< 2^40`).
+    if (wave_hlc_ts >> 16) >= 100_000_000_000 {
+        ttl_ms.saturating_mul(1u64 << 16)
+    } else {
+        ttl_ms
+    }
+}
+
 fn prune_expired_system_rings_deterministic(
     storage: &impl PageSource,
     overlay: &mut SavepointOverlay,
@@ -5127,8 +5404,9 @@ fn prune_expired_system_rings_deterministic(
     nosql_ttl_ms: u64,
 ) -> Result<(), HeartwoodDbError> {
     // 1. Prune up to `MAX_TTL_PRUNE_PER_WAVE` expired `SPACE_TX_IDEMPOTENCY` entries via `SPACE_TX_IDEMPOTENCY_EXPIRY`
-    if idemp_ttl_ms > 0 && wave_hlc_ts > idemp_ttl_ms {
-        let cutoff_hlc = wave_hlc_ts - idemp_ttl_ms;
+    let idemp_ttl_hlc = ttl_ms_to_hlc_delta(wave_hlc_ts, idemp_ttl_ms);
+    if idemp_ttl_hlc > 0 && wave_hlc_ts > idemp_ttl_hlc {
+        let cutoff_hlc = wave_hlc_ts - idemp_ttl_hlc;
         let end_key = encode_sortable_key(&[Value::BigInt(cutoff_hlc.saturating_add(1) as i64)]);
         let exp_tree = BPlusTree::new(SPACE_TX_IDEMPOTENCY_EXPIRY);
         let idemp_tree = BPlusTree::new(SPACE_TX_IDEMPOTENCY);
@@ -5161,8 +5439,9 @@ fn prune_expired_system_rings_deterministic(
     }
 
     // 2. Prune up to `MAX_TTL_PRUNE_PER_WAVE` expired `SPACE_NOSQL_EVENTS` changefeed ring entries
-    if nosql_ttl_ms > 0 && wave_hlc_ts > nosql_ttl_ms {
-        let cutoff_hlc = wave_hlc_ts - nosql_ttl_ms;
+    let nosql_ttl_hlc = ttl_ms_to_hlc_delta(wave_hlc_ts, nosql_ttl_ms);
+    if nosql_ttl_hlc > 0 && wave_hlc_ts > nosql_ttl_hlc {
+        let cutoff_hlc = wave_hlc_ts - nosql_ttl_hlc;
         let nosql_ev_tree = BPlusTree::new(SPACE_NOSQL_EVENTS);
         let oldest_batch = nosql_ev_tree.range_scan_limit(
             storage,

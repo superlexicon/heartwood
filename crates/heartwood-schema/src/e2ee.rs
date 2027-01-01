@@ -45,6 +45,7 @@ pub const UDK_X25519_WRAP_PREFIX: &str = "hw_udk_x25519_v1:";
 pub const SCOPE_GRANT_X25519_PREFIX: &str = "hw_scope_x25519_v1:";
 pub const ROLE_ADMIN_WRAP_PREFIX: &str = "hw_role_admin_v1:";
 pub const ROLE_SUPER_WRAP_PREFIX: &str = "hw_role_super_v1:";
+pub const CLUSTER_TLS_NODE_WRAP_PREFIX: &str = "hw_tls_node_v1:";
 
 // -----------------------------------------------------------------------------
 // Pure-Rust Constant-Time RFC 7748 X25519 Montgomery Ladder (GF(2^255 - 19))
@@ -235,6 +236,43 @@ pub fn derive_admin_x25519_keypair_from_seed(ed25519_seed: &[u8; 32]) -> ([u8; 3
     let secret = blake3::derive_key("HW_ADMIN_X25519_SECRET_V1", ed25519_seed);
     let pubkey = x25519_public_from_secret(&secret);
     (secret, pubkey)
+}
+
+/// Converts a 32-byte RFC 8032 `Ed25519` private seed into its birationally equivalent clamped
+/// 32-byte `X25519` private scalar (`SHA-512(seed)[0..32]`), matching `ed25519_pubkey_to_x25519`.
+pub fn ed25519_seed_to_x25519_secret(ed25519_seed: &[u8; 32]) -> [u8; 32] {
+    let digest = ring::digest::digest(&ring::digest::SHA512, ed25519_seed);
+    let mut scalar = [0u8; 32];
+    scalar.copy_from_slice(&digest.as_ref()[0..32]);
+    scalar[0] &= 248;
+    scalar[31] = (scalar[31] & 127) | 64;
+    scalar
+}
+
+/// Converts a 32-byte RFC 8032 `Ed25519` public key (`y` coordinate) into its birationally
+/// equivalent 32-byte Montgomery `X25519` public key `u = (1 + y) * (1 - y)^(-1) mod (2^255 - 19)`,
+/// enabling a node to seal `X25519` keyboxes directly to any validator or standby replica knowing
+/// only its pinned `Ed25519` public key!
+pub fn ed25519_pubkey_to_x25519(ed25519_pk: &[u8; 32]) -> Result<[u8; 32], HwsError> {
+    let y = unpack25519(ed25519_pk);
+    let mut one: Fe = [0; 16];
+    one[0] = 1;
+    let one_minus_y = fe_sub(&one, &y);
+    let denom_bytes = pack25519(&one_minus_y);
+    if is_all_zero_32(&denom_bytes) {
+        return Err(HwsError::RequestInvalid(
+            "Rejected identity/low-order Ed25519 public key (y == 1)".into(),
+        ));
+    }
+    let one_plus_y = fe_add(&one, &y);
+    let inv_denom = fe_inv(&one_minus_y);
+    let u = pack25519(&fe_mul(&one_plus_y, &inv_denom));
+    if is_all_zero_32(&u) {
+        return Err(HwsError::RequestInvalid(
+            "Rejected low-order Ed25519 public key mapping to u == 0".into(),
+        ));
+    }
+    Ok(u)
 }
 
 pub fn decode_x25519_pubkey_hex(raw: &str) -> Result<[u8; 32], HwsError> {
@@ -1338,5 +1376,46 @@ mod tests {
                 .unwrap(),
             tricky_bin
         );
+    }
+
+    #[test]
+    fn ed25519_to_x25519_birational_map_matches_ring_keypair_and_seals_node_keyboxes() {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        for b in [0x11u8, 0x42, 0x7F, 0xA9, 0xFE] {
+            let mut seed = [0u8; 32];
+            for (idx, slot) in seed.iter_mut().enumerate() {
+                *slot = b.wrapping_add((idx as u8).wrapping_mul(17));
+            }
+            let kp = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+            let mut ed_pk = [0u8; 32];
+            ed_pk.copy_from_slice(kp.public_key().as_ref());
+
+            let x_sec = ed25519_seed_to_x25519_secret(&seed);
+            let x_pub_from_sec = x25519_public_from_secret(&x_sec);
+            let x_pub_from_ed = ed25519_pubkey_to_x25519(&ed_pk).unwrap();
+            assert_eq!(
+                x_pub_from_sec, x_pub_from_ed,
+                "Birational Ed25519->X25519 public key MUST match clamped SHA-512(seed)[0..32] X25519 scalar!"
+            );
+
+            let cert_dek = [b ^ 0x5A; 32];
+            let aad = "HW_CLUSTER_TLS_DEK_V1:epoch=1:node=101";
+            let box_str = seal_key32_to_static_x25519(
+                CLUSTER_TLS_NODE_WRAP_PREFIX,
+                aad,
+                &cert_dek,
+                &x_pub_from_ed,
+            )
+            .unwrap();
+            let unwrapped = open_key32_with_static_x25519(
+                CLUSTER_TLS_NODE_WRAP_PREFIX,
+                aad,
+                &box_str,
+                &x_sec,
+            )
+            .unwrap();
+            assert_eq!(unwrapped, cert_dek);
+        }
     }
 }

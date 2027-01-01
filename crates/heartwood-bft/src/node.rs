@@ -988,6 +988,10 @@ impl MysticetiNode {
         self.identity.public_key_bytes()
     }
 
+    pub fn node_x25519_secret_bytes(&self) -> [u8; 32] {
+        self.identity.x25519_secret_bytes()
+    }
+
     pub fn sign_node_proof(&self, msg: &[u8]) -> Vec<u8> {
         let d = *blake3::hash(msg).as_bytes();
         self.identity.sign_digest(&d)
@@ -1142,12 +1146,13 @@ impl MysticetiNode {
                     break;
                 }
                 let mut cur_r = next_undecided.min(max_active).saturating_sub(2).max(1);
-                for _ in 0..8 {
+                for _ in 0..32 {
                     if cur_r > st.max_round {
                         break;
                     }
-                    match self.transport.fetch_vertices_from_round(p, cur_r, 128).await {
+                    match self.transport.fetch_vertices_from_round(p, cur_r, 250).await {
                         Ok(batch) if !batch.is_empty() => {
+                            let count = batch.len();
                             let mut max_seen = cur_r;
                             for v in batch {
                                 if v.round > max_seen {
@@ -1155,7 +1160,12 @@ impl MysticetiNode {
                                 }
                                 let _ = self.receive_remote_vertex(v);
                             }
-                            cur_r = max_seen + 1;
+                            if count < 250 || max_seen >= st.max_round {
+                                break;
+                            }
+                            // Re-include `max_seen` when hitting the batch cap so remaining
+                            // authors of a partially fetched boundary round are never skipped!
+                            cur_r = if max_seen > cur_r { max_seen } else { cur_r + 1 };
                         }
                         _ => break,
                     }
@@ -2794,10 +2804,10 @@ impl MysticetiNode {
                                 .min(local_max_round)
                                 .saturating_sub(3)
                                 .max(1);
-                            for _ in 0..4 {
+                            for _ in 0..8 {
                                 match node
                                     .transport
-                                    .fetch_vertices_from_round(peer, start_r, 128)
+                                    .fetch_vertices_from_round(peer, start_r, 250)
                                     .await
                                 {
                                     Ok(fetched) if !fetched.is_empty() => {
@@ -2809,10 +2819,10 @@ impl MysticetiNode {
                                             }
                                             let _ = node.receive_remote_vertex(v);
                                         }
-                                        if count < 128 || max_r >= head.max_round {
+                                        if count < 250 || max_r >= head.max_round {
                                             break;
                                         }
-                                        start_r = max_r + 1;
+                                        start_r = if max_r > start_r { max_r } else { start_r + 1 };
                                     }
                                     _ => break,
                                 }

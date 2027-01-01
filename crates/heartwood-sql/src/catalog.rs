@@ -20,6 +20,8 @@ pub const SPACE_DECRYPTION_AUDIT: u32 = 14;
 pub const SPACE_SECURITY_THREATS: u32 = 15;
 pub const SPACE_NODE_TELEMETRY: u32 = 16;
 pub const SPACE_AUTOSCALE_STATE: u32 = 17;
+pub const SPACE_ACME_CHALLENGES: u32 = 18;
+pub const SPACE_TLS_CERTIFICATES: u32 = 19;
 pub const FIRST_USER_SPACE_ID: u32 = 100;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

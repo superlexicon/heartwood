@@ -134,3 +134,21 @@ Heartwood scales out horizontally above its **immutable 5-node Core Validator fl
    - When load drops below `scale_down_threshold_pct` past `scale_down_cooldown_ms`, a `4-of-5` `DrainAndWipeElasticReplica` lease drains active requests/SSE streams (clients reconnect seamlessly via `_stream_acks` with `RPO = 0, RTO = 0`), volatile-wipes the RAM DEK, overwrites every scratch file with zeros (`sync_all`), and unlinks the directory—while **never** scaling below the `5`-node Core Validator floor.
    - Inspect live telemetry & lease state via signed `GET /admin/v1/autoscale/status` (`ops:metrics`), and let `heartwood-client-core` (`"refresh_cluster_endpoints"` / `GET /auth/v1/cluster/endpoints`) verify `4-of-5` `AutoscaleLeaseCert`s offline to balance traffic across `5 + K` nodes.
 
+---
+
+## 7. Built-In BFT-Replicated ACME SSL Manager (`TLS-ALPN-01` + Route 53 Wildcards) & P2C Client Load Balancing
+
+Heartwood eliminates external `certbot` cron jobs, Caddy/Nginx reverse proxies, and AWS ALB load balancers cleanly:
+
+1. **Split-Trust Boundary (`443` WebPKI Outer + `19080` Private `PlatformRootCa` Mesh):**
+   - Internal validator-to-validator mesh (`19080`) remains 100% locked to Heartwood's private `PlatformRootCa`.
+   - Public port `443` uses automated RFC 8555 ACME v2 WebPKI certificates so browsers (`Flutter Web / WASM`, `fetch`, `EventSource`) connect natively, while Heartwood's mandatory inner `Ed25519`-pinned `X25519` PFS handshake ensures even a compromised public SSL CA cannot MITM Heartwood traffic.
+2. **Single-Proposer Issuance + `X25519`-Sealed BFT Distribution (`SPACE_TLS_CERTIFICATES`):**
+   - **Explicit Domains (`api.yourdomain.com`):** Automatically uses port-`443` RFC 8737 `TLS-ALPN-01` (`acme-tls/1`) backed by `SPACE_ACME_CHALLENGES` (port `80` stays closed; zero DNS keys; works across 5-IP Route 53 Multi-Value DNS).
+   - **Wildcard Domains (`*.api.yourdomain.com`):** Add one permanent `CNAME` in your main Route 53 zone (`_acme-challenge.api.yourdomain.com -> _acme-challenge.acme-zone.yourdomain.com`) pointing to a dedicated empty Route 53 zone (`Z_ACME_ONLY`). Configure `Route53Dns01Config::keyless_ec2_imds("Z_ACME_ONLY", ...)` **only on the AWS validator** (`TXT`-only IAM Role on `Z_ACME_ONLY`; zero AWS keys on GCP, Azure, Hetzner, or OCI).
+   - Only **1 Core Validator** places **1 ACME order** per renewal cycle (`2/3` lifetime, ready for 90-day and 47-day certs), encrypts the TLS private key under a random 32-byte `cert_dek`, and seals `cert_dek` into birational `Ed25519 -> X25519` keyboxes (`wrapped_cert_deks`) for all 5 Core Validators and Standby Elastic Replicas—delivering **`0 ms` wildcard HTTPS readiness** on Elastic Replica wake-up and **zero-downtime `ResolvesServerCert` hot-swaps** (`GET /admin/v1/tls/status`, `POST /admin/v1/tls/renew`).
+3. **Zero-Polling Topology Auto-Sync (`x-hw-topology-epoch`) & Power-of-Two-Choices (P2C) Client Load Balancing:**
+   - Use Route 53 Multi-Value `A`/`AAAA` records on `api.yourdomain.com` for cold initial bootstrap.
+   - Every response piggybacks `x-hw-topology-epoch`, `x-hw-node-load-pct`, and `x-hw-node-draining`. `heartwood-client-core` automatically syncs `/auth/v1/cluster/endpoints` when `x-hw-topology-epoch` advances (verifying `4-of-5` `AutoscaleLeaseCert`s offline) and uses **Power-of-Two-Choices (P2C)** across server `load_pct` + client EWMA-RTT (`"cluster_lb_stats"`) to steer reads, `/blobs`, and `SSE` streams toward low-load Elastic Replicas with `0 ms` RTO failover.
+
+

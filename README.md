@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="docs/SECURITY_AND_VERIFICATION.md"><img src="https://img.shields.io/badge/Security-All--or--Nothing_BFT-10B981?style=flat-square" alt="All-or-Nothing BFT"/></a>
-  <a href="crates/heartwood/tests/red_team_attack_gauntlet.rs"><img src="https://img.shields.io/badge/Red--Team_%26_Chaos_Tests-55%2F55_Passing-34D399?style=flat-square" alt="55/55 Tests Passing"/></a>
+  <a href="crates/heartwood/tests/red_team_attack_gauntlet.rs"><img src="https://img.shields.io/badge/Red--Team_%26_Chaos_Tests-58%2F58_Passing-34D399?style=flat-square" alt="58/58 Tests Passing"/></a>
   <a href="docs/wiki/Zero-Downtime-Zero-RTO-Zero-RPO.md"><img src="https://img.shields.io/badge/Failover_RTO-0_ms-F59E0B?style=flat-square" alt="0 ms RTO"/></a>
   <a href="docs/wiki/Zero-Downtime-Zero-RTO-Zero-RPO.md"><img src="https://img.shields.io/badge/RPO-Zero_(7--Yr_WORM)-FBBF24?style=flat-square" alt="Zero RPO"/></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Engine-100%25_Pure_Rust-38BDF8?style=flat-square" alt="100% Pure Rust"/></a>
@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="docs/wiki/Home.md"><b>Visual Product Wiki</b></a> ·
-  <a href="docs/SECURITY_AND_VERIFICATION.md"><b>Security Whitepaper &amp; 55-Test Dossier</b></a> ·
+  <a href="docs/SECURITY_AND_VERIFICATION.md"><b>Security Whitepaper &amp; 58-Test Dossier</b></a> ·
   <a href="docs/HWS_SCHEMA_AND_CLIENT_SDK_REFERENCE.md"><b><code>.hws</code> Schema &amp; SDK Reference</b></a> ·
   <a href="docs/PRODUCTION_GENESIS_AND_DEPLOYMENT_RUNBOOK.md"><b>5-Cloud Bare-VM Runbook</b></a>
 </p>
@@ -58,7 +58,8 @@ In **Heartwood's all-peer `Mysticeti-BFT` causal DAG**, **every node is simultan
 - **`RTO = 0 ms` on Server Crash or Active Host Attack:** If Node 5 loses power—or is compromised and attempts to double-sign conflicting transactions—Nodes 1–4 commit the very next wave in **`0 ms` without an election pause**, while a single honest witness slashes the equivocator cluster-wide.
 - **`RPO = 0` + Live Compensating Rollback (`RollbackCert`):** Every finalized write is sealed across a 4-node multi-cloud quorum with reversible `<table>_history` deltas and 7-year WORM retention. If buggy logic ships, an `M`-of-`N` (`2`-of-`3`) Superadmin multisig rewinds live state to `target_lsn` **online** without losing a single audit record.
 - **Zero-Touch Rolling Upgrades & Multi-Day Self-Healing:** Restart nodes one-by-one with a new binary—each node catches up via `(f + 1)`-verified `2 MiB` MVCC snapshot & `BlobVault` chunks and executes any new migrations idempotently once.
-- **Quorum-Certified Elastic Autoscaling (`5 -> 5 + K -> 5`) With Zero Cloud API Keys:** Realtime load telemetry persisted in `SPACE_NODE_TELEMETRY` drives a Byzantine-resistant `(f + 1)` trimmed-median hysteresis controller. When sustained load exceeds threshold, `4-of-5` Core Validators co-sign an `AutoscaleLeaseCert` to wake dormant zero-secret `hwood standby-agent` Linux VMs as non-voting **Elastic Edge-Replicas** (serving local `~1.5 µs` reads, PFS handshakes, encrypted `SSE` streams, and forwarding signed writes over SPIFFE mTLS)—then gracefully drains (`RPO = 0` via `_stream_acks`) and zero-wipes them back to the **5-node Core Validator floor** when load subsides.
+- **Quorum-Certified Elastic Autoscaling (`5 -> 5 + K -> 5`) With Zero Cloud API Keys:** Realtime load telemetry persisted in `SPACE_NODE_TELEMETRY` drives a Byzantine-resistant `(f + 1)` trimmed-median hysteresis controller. When sustained load exceeds threshold, `4-of-5` Core Validators co-sign an `AutoscaleLeaseCert` to wake dormant zero-secret `hwood standby-agent` Linux VMs as non-voting **Elastic Edge-Replicas**—and `heartwood-client-core` auto-discovers them via piggybacked `x-hw-topology-epoch` headers (zero manual polling), steering traffic via **Power-of-Two-Choices (P2C)** server-load + RTT balancing before draining (`RPO = 0` via `_stream_acks`) and zero-wiping back to the **5-node Core Validator floor** when load subsides.
+- **Built-In BFT-Replicated ACME v2 SSL Bot (`TLS-ALPN-01` + Route 53 Wildcards) With Zero-Downtime Hot-Swap:** Eliminates `certbot` cron jobs, Caddy, and Nginx. A single healthy Core Validator issues/renews public WebPKI certificates (port-`443` `TLS-ALPN-01` for explicit domains; BFT-delegated keyless EC2 `IMDSv2` AWS SigV4 Route 53 `DNS-01` on an isolated `Z_ACME_ONLY` `CNAME` zone for `*.yourdomain.com` wildcards), seals the TLS private key into per-node `Ed25519 -> X25519` keyboxes in `SPACE_TLS_CERTIFICATES`, and hot-swaps `ResolvesServerCert` in RAM across all `5 + K` nodes with **zero dropped `SSE` connections** and **`0 ms` HTTPS readiness** on newly awakened Elastic Replicas.
 
 ---
 
@@ -92,10 +93,11 @@ Instead of maintaining separate SQL DDL files, ORM models, REST controllers, Ope
 
 ## Quick Start: Verify Everything Locally in 60 Seconds
 
-### 1. Run the 5-Node Live Red-Team Gauntlet, 5-to-7-to-5 Elastic Autoscaling Suite & Full 53-Test Rust Workspace
+### 1. Run the 5-Node Live Red-Team Gauntlet, Elastic Autoscaling, ACME Wildcard/P2C LB & Full 56-Test Rust Suite
 ```bash
 cargo test -p heartwood --test red_team_attack_gauntlet -- --nocapture --test-threads=1
 cargo test -p heartwood --test elastic_autoscale_and_standby_agent -- --nocapture --test-threads=1
+cargo test -p heartwood --test acme_wildcard_tls_and_p2c_lb -- --nocapture --test-threads=1
 cargo test --workspace -- --test-threads=1
 ```
 

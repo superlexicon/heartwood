@@ -703,14 +703,23 @@ async fn live_5_to_7_to_5_quorum_elastic_autoscaling_byzantine_spoof_defense_and
     //          & Forged `< Q` (`3-of-5`) `AutoscaleLeaseCert` Rejection (`403`)
     // =========================================================================
     handles[4].set_synthetic_load_override(Some(100)); // Compromised Node 5 spoofs 100% CPU/RPS!
-    tokio::time::sleep(Duration::from_millis(550)).await;
-
-    let tel_after_spoof = handles[0].bft.db().list_latest_node_telemetry();
-    let n5_sample = tel_after_spoof
-        .iter()
-        .find(|s| s.node_id == 5)
-        .expect("Node 5 telemetry must be persisted");
-    assert_eq!(n5_sample.load_pct, 100);
+    let spoof_wait = Instant::now();
+    loop {
+        let tel_after_spoof = handles[0].bft.db().list_latest_node_telemetry();
+        if tel_after_spoof
+            .iter()
+            .any(|s| s.node_id == 5 && s.load_pct == 100)
+        {
+            break;
+        }
+        assert!(
+            spoof_wait.elapsed() < Duration::from_secs(5),
+            "Timed out waiting for Node 5 spoofed 100% telemetry sample"
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    // Wait two evaluation ticks after the 100% sample lands to verify it never triggers scale-up!
+    tokio::time::sleep(Duration::from_millis(500)).await;
 
     let astate_spoof = handles[0].bft.db().autoscale_state().unwrap();
     assert_eq!(
@@ -1046,7 +1055,12 @@ async fn live_5_to_7_to_5_quorum_elastic_autoscaling_byzantine_spoof_defense_and
         &create_w_hdrs,
     )
     .await;
-    assert_eq!(st_cw, reqwest::StatusCode::OK);
+    assert_eq!(
+        st_cw,
+        reqwest::StatusCode::OK,
+        "Replica 102 wallet create failed: {}",
+        String::from_utf8_lossy(&cw_bytes)
+    );
     let cw_lsn = serde_json::from_slice::<serde_json::Value>(&cw_bytes).unwrap()["commit_lsn"]
         .as_u64()
         .unwrap();

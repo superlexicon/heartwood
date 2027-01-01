@@ -90,6 +90,28 @@ impl AutoscaleClusterOptions {
     }
 }
 
+/// Computes a strictly monotonic cluster topology epoch `(next_lease_epoch << 8) | online_ready_replicas`
+/// that advances both when a `4-of-5` `AutoscaleLeaseCert` scales out AND once the awakened Elastic
+/// Replica binds its HTTPS listener and publishes its initial `SPACE_NODE_TELEMETRY` heartbeat!
+pub fn compute_ready_topology_epoch(db: &HeartwoodDatabase, quorum_size: usize) -> u64 {
+    let Some(astate) = db.autoscale_state() else {
+        return 0;
+    };
+    let q = quorum_size.max(1);
+    let telemetry = db.list_latest_node_telemetry();
+    let mut ready_online_replicas = 0u64;
+    for rid in &astate.active_replica_ids {
+        let cert_ok = astate.leases.get(rid).is_some_and(|l| {
+            l.action == AutoscaleAction::ActivateElasticReplica && l.is_quorum_certified(q)
+        });
+        let tel_ok = telemetry.iter().any(|s| s.node_id == *rid);
+        if cert_ok && tel_ok {
+            ready_online_replicas += 1;
+        }
+    }
+    (astate.next_lease_epoch << 8) | ready_online_replicas.min(255)
+}
+
 /// Spawns the background node load telemetry reporter, `4-of-5` Core Validator lease endorser,
 /// and idempotent standby-agent lease dispatcher.
 pub fn spawn_autoscale_daemon(
@@ -110,6 +132,32 @@ pub fn spawn_autoscale_daemon(
         .as_ref()
         .map(|o| o.target_sse_per_node.max(1))
         .unwrap_or(2_000);
+
+    // Spawn an instant 0-delay LSN watcher so `x-hw-topology-epoch` and `x-hw-node-draining`
+    // response headers update on the exact BFT wave a scale-up or scale-down commits!
+    {
+        let bft_w = Arc::clone(&bft);
+        let sec_w = sec_state.clone();
+        tokio::spawn(async move {
+            let db = bft_w.db().clone();
+            let my_id = bft_w.node_id();
+            let is_rep = bft_w.is_elastic_replica();
+            let mut lsn_rx = db.subscribe_applied_lsn();
+            loop {
+                let q = bft_w.status().quorum_size.max(1);
+                let epoch = compute_ready_topology_epoch(&db, q);
+                let draining = bft_w.is_draining()
+                    || (is_rep
+                        && db
+                            .autoscale_state()
+                            .is_some_and(|s| s.draining_replica_ids.contains(&my_id)));
+                sec_w.sync_topology_epoch_and_drain(epoch, draining);
+                if lsn_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
 
     tokio::spawn(async move {
         let agent_http = reqwest::Client::builder()
@@ -193,6 +241,14 @@ pub fn spawn_autoscale_daemon(
                 rps_score.max(sse_score).max(inf_score).min(100) as u8
             };
             let load_pct = override_opt.map(|v| v.min(100)).unwrap_or(computed_pct);
+            let cur_topo_epoch = compute_ready_topology_epoch(bft.db(), st.quorum_size);
+            let cur_draining = bft.is_draining()
+                || (is_replica
+                    && bft
+                        .db()
+                        .autoscale_state()
+                        .is_some_and(|s| s.draining_replica_ids.contains(&my_id)));
+            sec_state.set_topology_hints(cur_topo_epoch, load_pct, cur_draining);
 
             // For Elastic Replicas, only report telemetry while we hold an active lease
             if is_replica {
@@ -290,6 +346,8 @@ pub struct AdvertisedElasticReplica {
     pub replica_node_id: u64,
     pub https_addr: String,
     pub ed25519_pubkey_hex: String,
+    pub load_pct: u8,
+    pub ready_telemetry: bool,
     pub lease_cert: AutoscaleLeaseCert,
 }
 
@@ -301,12 +359,23 @@ pub fn autoscale_public_router(platform_name: String, bft: Arc<MysticetiNode>) -
             let bft = Arc::clone(&bft);
             async move {
                 let st = bft.status();
+                let latest_tel = bft.db().list_latest_node_telemetry();
+                let load_by_node: BTreeMap<u64, u8> = latest_tel
+                    .iter()
+                    .map(|s| (s.node_id, s.load_pct))
+                    .collect();
+
                 let mut roster_pubkeys = BTreeMap::new();
                 let mut core_endpoints = Vec::with_capacity(st.members.len());
+                let mut endpoint_loads: BTreeMap<String, u8> = BTreeMap::new();
                 for m in &st.members {
                     if !st.quarantined_nodes.contains(&m.node_id) {
                         core_endpoints.push(m.http_addr.clone());
                         roster_pubkeys.insert(m.node_id, hex::encode(m.ed25519_pubkey));
+                        endpoint_loads.insert(
+                            m.http_addr.clone(),
+                            load_by_node.get(&m.node_id).copied().unwrap_or(0),
+                        );
                     }
                 }
 
@@ -314,6 +383,7 @@ pub fn autoscale_public_router(platform_name: String, bft: Arc<MysticetiNode>) -
                 let mut all_active_endpoints = core_endpoints.clone();
                 let mut draining_ids = Vec::new();
                 let q = st.quorum_size.max(1);
+                let topology_epoch = compute_ready_topology_epoch(bft.db(), q);
 
                 if let Some(astate) = bft.db().autoscale_state() {
                     draining_ids = astate.draining_replica_ids.clone();
@@ -324,12 +394,17 @@ pub fn autoscale_public_router(platform_name: String, bft: Arc<MysticetiNode>) -
                             {
                                 let cert = AutoscaleLeaseCert::from_record(lease);
                                 let pk_hex = hex::encode(lease.replica_ed25519_pubkey);
+                                let has_tel = load_by_node.contains_key(rid);
+                                let r_load = load_by_node.get(rid).copied().unwrap_or(0);
                                 roster_pubkeys.insert(*rid, pk_hex.clone());
                                 all_active_endpoints.push(lease.replica_https_addr.clone());
+                                endpoint_loads.insert(lease.replica_https_addr.clone(), r_load);
                                 active_elastic_replicas.push(AdvertisedElasticReplica {
                                     replica_node_id: *rid,
                                     https_addr: lease.replica_https_addr.clone(),
                                     ed25519_pubkey_hex: pk_hex,
+                                    load_pct: r_load,
+                                    ready_telemetry: has_tel,
                                     lease_cert: cert,
                                 });
                             }
@@ -342,10 +417,12 @@ pub fn autoscale_public_router(platform_name: String, bft: Arc<MysticetiNode>) -
                     Json(serde_json::json!({
                         "platform": platform,
                         "quorum_size": st.quorum_size,
+                        "topology_epoch": topology_epoch,
                         "core_endpoints": core_endpoints,
                         "active_elastic_replicas": active_elastic_replicas,
                         "draining_replica_ids": draining_ids,
                         "all_active_endpoints": all_active_endpoints,
+                        "endpoint_loads": endpoint_loads,
                         "roster_pubkeys": roster_pubkeys,
                     })),
                 )

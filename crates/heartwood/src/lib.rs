@@ -1,5 +1,6 @@
 //! Heartwood High-Level `HeartwoodApp` Builder Framework for `5+` Node BFT Core APIs.
 
+pub mod acme;
 pub mod autoscale;
 pub mod envelope;
 pub mod genesis;
@@ -46,6 +47,12 @@ pub use heartwood_bft::{
     UpsertAdminRoleCert, canonical_admin_account_pop_bytes, encode_multisig_approvals,
     validate_multi_provider_diversity,
 };
+pub use acme::{
+    AcmeClusterOptions, DEFAULT_EC2_IMDS_ENDPOINT, DEFAULT_ROUTE53_ENDPOINT,
+    LETS_ENCRYPT_PROD_DIRECTORY, LETS_ENCRYPT_STAGING_DIRECTORY, Route53CredentialsMode,
+    Route53Dns01Config, base64url_decode, base64url_encode, seal_cluster_tls_bundle,
+    unseal_and_apply_tls_bundle_for_node,
+};
 pub use autoscale::{
     AdvertisedElasticReplica, AutoscaleClusterOptions, ElasticReplicaBootParams, ReplicaLauncherFn,
     StandbyAgentConfig, StandbyAgentHandle, StandbyAgentStatus, spawn_standby_host_agent,
@@ -53,9 +60,10 @@ pub use autoscale::{
 };
 pub use heartwood_mesh::AdminClientMtlsIdentity as SuperadminMtlsIdentity;
 pub use envelope::{
-    ClientPfsSession, EncryptedClientRequest, HDR_ENC_QUERY, HDR_ENVELOPE_AUTH,
-    HDR_ENVELOPE_NONCE, HDR_ENVELOPE_SSE, HDR_ENVELOPE_TICKET, HandshakeRequest,
-    HandshakeResponse, PFS_TICKET_EPOCH_DURATION_MS, PfsEnvelopeState, SignedNodeTicketPubkey,
+    ClientPfsSession, DynamicTlsCertResolver, EncryptedClientRequest, HDR_ENC_QUERY,
+    HDR_ENVELOPE_AUTH, HDR_ENVELOPE_NONCE, HDR_ENVELOPE_SSE, HDR_ENVELOPE_TICKET,
+    HandshakeRequest, HandshakeResponse, PFS_TICKET_EPOCH_DURATION_MS, PfsEnvelopeState,
+    SignedNodeTicketPubkey,
 };
 pub use heartwood_schema::HDR_PFS_SESSION_BIND;
 pub use heartwood_blobs::{DEFAULT_MAX_BLOB_SIZE_BYTES, MAX_ALLOWED_BLOB_CAP_BYTES};
@@ -64,18 +72,21 @@ pub use heartwood_gateway::CapabilityClaims as SideAppClaims;
 pub use heartwood_sql::{QueryResultSet, SqlParams};
 pub use heartwood_schema;
 pub use heartwood_storage::{
-    AdminAccountRecord, AdminRoleRecord, AutoscaleAction, AutoscaleLeaseRecord,
-    AutoscalePolicyConfig, ChangeEvent as EventDoc, DecryptionAuditRecord, NodeLoadSample,
-    PersistedAutoscaleState, PrincipalScopeGrantRecord, RejectCode as DomainRejectCode,
-    SecurityThreatRecord, StandbyHostSpec, ThreatEnforcementAction,
+    AcmeChallengeKind, AcmeChallengeRecord, AdminAccountRecord, AdminRoleRecord, AutoscaleAction,
+    AutoscaleLeaseRecord, AutoscalePolicyConfig, ChangeEvent as EventDoc, DecryptionAuditRecord,
+    NodeLoadSample, PersistedAutoscaleState, PersistedClusterTlsBundle, PrincipalScopeGrantRecord,
+    RejectCode as DomainRejectCode, SecurityThreatRecord, StandbyHostSpec, ThreatEnforcementAction,
 };
 pub use genesis::{
     ClusterGenesisConfig, GenesisDurability, GenesisError, GenesisGovernance, GenesisNetwork,
     GenesisRetention, SecurityProfile, SuperadminEntry, canonical_superadmin_pop_bytes,
 };
 pub use hws_runtime::{HwsRuntime, HwsRustHandler, VerifiedPrincipal};
-pub use security::{HDR_POW_CHALLENGE, HDR_POW_SOLUTION, solve_blake3_pow_challenge};
-pub use security::{BftRollbackCertVerifier, HttpSecurityState, verify_signed_admin_headers};
+pub use security::{
+    BftRollbackCertVerifier, HDR_NODE_DRAINING, HDR_NODE_LOAD_PCT, HDR_POW_CHALLENGE,
+    HDR_POW_SOLUTION, HDR_TOPOLOGY_EPOCH, HttpSecurityState, solve_blake3_pow_challenge,
+    verify_signed_admin_headers,
+};
 
 /// Tunable read consistency modes across load-balanced `x` API nodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -473,6 +484,8 @@ pub struct RunningNodeHandle {
     pub http_addr: SocketAddr,
     pub mesh_addr: SocketAddr,
     sec_state: security::HttpSecurityState,
+    tls_resolver: Option<Arc<envelope::DynamicTlsCertResolver>>,
+    acme_manual_trigger: Option<Arc<tokio::sync::Notify>>,
     ready_rx: watch::Receiver<bool>,
     http_stop: Option<oneshot::Sender<()>>,
     http_task: Option<JoinHandle<()>>,
@@ -481,6 +494,8 @@ pub struct RunningNodeHandle {
     archiver_task: Option<JoinHandle<()>>,
     threat_promoter_task: Option<JoinHandle<()>>,
     autoscale_task: Option<JoinHandle<()>>,
+    tls_watch_task: Option<JoinHandle<()>>,
+    acme_task: Option<JoinHandle<()>>,
 }
 
 impl RunningNodeHandle {
@@ -524,6 +539,12 @@ impl RunningNodeHandle {
         if let Some(t) = self.autoscale_task.take() {
             t.abort();
         }
+        if let Some(t) = self.acme_task.take() {
+            t.abort();
+        }
+        if let Some(t) = self.tls_watch_task.take() {
+            t.abort();
+        }
         Ok(())
     }
 
@@ -531,8 +552,24 @@ impl RunningNodeHandle {
         self.sec_state.set_synthetic_load_override(load_pct);
     }
 
+    pub fn tls_resolver(&self) -> Option<&Arc<envelope::DynamicTlsCertResolver>> {
+        self.tls_resolver.as_ref()
+    }
+
+    pub fn trigger_acme_renewal(&self) {
+        if let Some(ref trig) = self.acme_manual_trigger {
+            trig.notify_one();
+        }
+    }
+
     pub fn hard_crash_stop(&mut self) {
         self.bft.stop();
+        if let Some(task) = self.acme_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.tls_watch_task.take() {
+            task.abort();
+        }
         if let Some(task) = self.autoscale_task.take() {
             task.abort();
         }
@@ -577,6 +614,7 @@ pub struct HeartwoodApp {
     max_blob_size_bytes: u64,
     node_role: NodeRole,
     autoscale_opts: Option<AutoscaleClusterOptions>,
+    acme_opts: Option<AcmeClusterOptions>,
 }
 
 pub type DistributedApp = HeartwoodApp;
@@ -606,7 +644,16 @@ impl HeartwoodApp {
             max_blob_size_bytes: DEFAULT_MAX_BLOB_SIZE_BYTES,
             node_role: NodeRole::CoreValidator,
             autoscale_opts: None,
+            acme_opts: None,
         }
+    }
+
+    /// Configures built-in BFT-replicated RFC 8555 ACME v2 (`TLS-ALPN-01` + Route 53 `DNS-01`
+    /// wildcards) with `X25519`-sealed `SPACE_TLS_CERTIFICATES` and zero-downtime hot-reload.
+    pub fn acme_tls(mut self, opts: AcmeClusterOptions) -> Self {
+        self.public_enable_tls = true;
+        self.acme_opts = Some(opts);
+        self
     }
 
     /// Configures this node's role (`CoreValidator` vs. non-voting `ElasticReplica`).
@@ -1071,6 +1118,27 @@ impl HeartwoodApp {
             Arc::clone(&req_enc_flag),
         );
 
+        let tls_resolver_opt = if self.public_enable_tls {
+            let res = envelope::DynamicTlsCertResolver::from_initial_identity(&cfg.identity)?;
+            res.bind_runtime(bft.db().clone(), pfs_state.clone());
+            // Apply any persisted/streamed BFT TLS bundle synchronously BEFORE opening the TCP listener!
+            if let Some(bundle) = bft.db().latest_cluster_tls_bundle() {
+                let _ = acme::unseal_and_apply_tls_bundle_for_node(
+                    &bundle,
+                    bft.node_id(),
+                    bft.node_x25519_secret_bytes(),
+                    &res,
+                );
+            }
+            Some(res)
+        } else {
+            None
+        };
+        let acme_manual_trigger = self
+            .acme_opts
+            .as_ref()
+            .map(|_| Arc::new(tokio::sync::Notify::new()));
+
         let ops_router = Router::new()
             .route(
                 "/cluster/status",
@@ -1134,11 +1202,18 @@ impl HeartwoodApp {
             .merge(autoscale::autoscale_admin_router(
                 Arc::clone(&bft),
                 bft.db().clone(),
+            ))
+            .merge(acme::acme_admin_router(
+                Arc::clone(&bft),
+                bft.db().clone(),
+                tls_resolver_opt.clone(),
+                acme_manual_trigger.clone(),
             ));
 
         let api_routes = Router::new()
             .nest("/sideapp/v1", gateway.http_router())
             .merge(envelope::pfs_handshake_router(pfs_state.clone()))
+            .merge(acme::acme_public_router(bft.db().clone()))
             .merge(autoscale::autoscale_public_router(
                 self.platform_name.clone(),
                 Arc::clone(&bft),
@@ -1208,7 +1283,10 @@ impl HeartwoodApp {
             ));
 
         let (bound_http_addr, http_stop_tx, http_task) = if self.public_enable_tls {
-            let tls_cfg = envelope::build_rustls_server_config(&cfg.identity, false)?;
+            let resolver = tls_resolver_opt
+                .clone()
+                .expect("tls_resolver_opt initialized when public_enable_tls == true");
+            let tls_cfg = envelope::build_dynamic_rustls_server_config(resolver, true)?;
             let tls_listener = envelope::RustlsAxumListener::bind(cfg.http_listen, tls_cfg).await?;
             let bound = axum::serve::Listener::local_addr(&tls_listener)?;
             let (stop_tx, stop_rx) = oneshot::channel::<()>();
@@ -1397,12 +1475,37 @@ impl HeartwoodApp {
             })
         });
 
+        let tls_watch_task = tls_resolver_opt
+            .as_ref()
+            .map(|res| acme::spawn_tls_bundle_watcher(Arc::clone(&bft), Arc::clone(res)));
+        let extra_standby_recipients: Vec<(u64, [u8; 32])> = self
+            .autoscale_opts
+            .as_ref()
+            .map(|ao| {
+                ao.standby_hosts
+                    .iter()
+                    .map(|sh| (sh.replica_node_id, sh.replica_ed25519_pubkey))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let acme_task = match (self.acme_opts, acme_manual_trigger.clone()) {
+            (Some(a_opts), Some(trig)) => Some(acme::spawn_acme_daemon(
+                Arc::clone(&bft),
+                a_opts,
+                extra_standby_recipients,
+                trig,
+            )),
+            _ => None,
+        };
+
         Ok(RunningNodeHandle {
             context: ctx,
             bft,
             http_addr: bound_http_addr,
             mesh_addr: bound_mesh_addr,
             sec_state,
+            tls_resolver: tls_resolver_opt,
+            acme_manual_trigger,
             ready_rx,
             http_stop: Some(http_stop_tx),
             http_task: Some(http_task),
@@ -1411,6 +1514,8 @@ impl HeartwoodApp {
             archiver_task,
             threat_promoter_task,
             autoscale_task,
+            tls_watch_task,
+            acme_task,
         })
     }
 

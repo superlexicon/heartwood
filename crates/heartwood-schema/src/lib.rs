@@ -17,11 +17,12 @@ pub use ast::{
 };
 pub use compiler::compile_schema_ast;
 pub use e2ee::{
-    DevicePairingReceiver, E2EE_BLOB_MIME, E2EE_BYTES_MAGIC, E2EE_ENVELOPE_PREFIX,
-    E2EE_ROLE_ENVELOPE_PREFIX, ROLE_ADMIN_WRAP_PREFIX, ROLE_SUPER_WRAP_PREFIX, ROLE_SUPERADMIN,
-    SCOPE_GRANT_X25519_PREFIX, UDK_SEED_WRAP_PREFIX, UDK_X25519_WRAP_PREFIX, UserDataKey,
-    canonical_e2ee_scope_id, decode_x25519_pubkey_hex, decrypt_scoped_column_str_with_scope_key,
-    decrypt_scoped_column_with_scope_key, derive_admin_x25519_keypair_from_seed,
+    CLUSTER_TLS_NODE_WRAP_PREFIX, DevicePairingReceiver, E2EE_BLOB_MIME, E2EE_BYTES_MAGIC,
+    E2EE_ENVELOPE_PREFIX, E2EE_ROLE_ENVELOPE_PREFIX, ROLE_ADMIN_WRAP_PREFIX,
+    ROLE_SUPER_WRAP_PREFIX, ROLE_SUPERADMIN, SCOPE_GRANT_X25519_PREFIX, UDK_SEED_WRAP_PREFIX,
+    UDK_X25519_WRAP_PREFIX, UserDataKey, canonical_e2ee_scope_id, decode_x25519_pubkey_hex,
+    decrypt_scoped_column_str_with_scope_key, decrypt_scoped_column_with_scope_key,
+    derive_admin_x25519_keypair_from_seed, ed25519_pubkey_to_x25519, ed25519_seed_to_x25519_secret,
     generate_x25519_keypair, open_key32_with_static_x25519, open_role_secret_as_admin,
     open_subrole_secret_with_superadmin_role, open_user_scope_grant_with_role_secret,
     seal_key32_to_static_x25519, seal_role_secret_for_admin,

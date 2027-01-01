@@ -328,6 +328,123 @@ pub fn canonical_autoscale_lease_proof_bytes(
     buf
 }
 
+// =============================================================================
+// BFT-Replicated ACME Challenge Store (`SPACE_ACME_CHALLENGES`) & `X25519`-Sealed
+// Cluster WebPKI TLS Certificate Bundle (`SPACE_TLS_CERTIFICATES`)
+// =============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcmeChallengeKind {
+    TlsAlpn01,
+    Dns01Route53,
+    Http01,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcmeChallengeRecord {
+    pub challenge_id: String,
+    pub kind: AcmeChallengeKind,
+    pub domain: String,
+    pub token: String,
+    pub key_authorization: String,
+    pub sha256_digest: [u8; 32],
+    pub proposer_node_id: u64,
+    pub dns_published_by_node: Option<u64>,
+    pub expires_at_ms: u64,
+}
+
+impl AcmeChallengeRecord {
+    pub fn is_active_at(&self, now_ms: u64) -> bool {
+        now_ms <= self.expires_at_ms
+    }
+}
+
+/// Replicated WebPKI TLS certificate bundle (`SPACE_TLS_CERTIFICATES`) whose private key is
+/// `ChaCha20-Poly1305`-encrypted under a random 32-byte `cert_dek` and sealed per-node via
+/// birational `Ed25519 -> X25519` keyboxes (`wrapped_cert_deks`), ensuring zero plaintext private
+/// key bytes ever appear in BFT vertices, WAL, `.hwd` pages, or forensic exports!
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedClusterTlsBundle {
+    pub bundle_epoch: u64,
+    pub domains: Vec<String>,
+    pub cert_chain_pem: String,
+    pub encrypted_key_pem_hex: String,
+    pub key_nonce_hex: String,
+    /// `node_id -> hw_tls_node_v1:<eph_pub>:<nonce>:<ct>` sealed exclusively to each authorized
+    /// Core Validator and registered Standby Elastic Replica.
+    pub wrapped_cert_deks: BTreeMap<u64, String>,
+    pub issued_by_node_id: u64,
+    pub issued_at_ms: u64,
+    pub not_after_ms: u64,
+    pub renew_after_ms: u64,
+}
+
+pub fn canonical_acme_challenge_proof_bytes(rec: &AcmeChallengeRecord) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(256);
+    buf.extend_from_slice(b"HW_ACME_CHALLENGE_UPSERT_V1\0");
+    for s in [
+        rec.challenge_id.as_str(),
+        rec.domain.as_str(),
+        rec.token.as_str(),
+        rec.key_authorization.as_str(),
+    ] {
+        let b = s.as_bytes();
+        buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        buf.extend_from_slice(b);
+    }
+    buf.push(match rec.kind {
+        AcmeChallengeKind::TlsAlpn01 => 1,
+        AcmeChallengeKind::Dns01Route53 => 2,
+        AcmeChallengeKind::Http01 => 3,
+    });
+    buf.extend_from_slice(&rec.sha256_digest);
+    buf.extend_from_slice(&rec.proposer_node_id.to_le_bytes());
+    buf.extend_from_slice(&rec.expires_at_ms.to_le_bytes());
+    buf
+}
+
+pub fn canonical_acme_dns_ready_proof_bytes(challenge_id: &str, publisher_node_id: u64) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(64 + challenge_id.len());
+    buf.extend_from_slice(b"HW_ACME_DNS_READY_V1\0");
+    buf.extend_from_slice(&(challenge_id.len() as u32).to_le_bytes());
+    buf.extend_from_slice(challenge_id.as_bytes());
+    buf.extend_from_slice(&publisher_node_id.to_le_bytes());
+    buf
+}
+
+pub fn canonical_acme_remove_proof_bytes(challenge_id: &str, validator_node_id: u64) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(64 + challenge_id.len());
+    buf.extend_from_slice(b"HW_ACME_CHALLENGE_REMOVE_V1\0");
+    buf.extend_from_slice(&(challenge_id.len() as u32).to_le_bytes());
+    buf.extend_from_slice(challenge_id.as_bytes());
+    buf.extend_from_slice(&validator_node_id.to_le_bytes());
+    buf
+}
+
+pub fn canonical_cluster_tls_bundle_proof_bytes(bundle: &PersistedClusterTlsBundle) -> Vec<u8> {
+    let mut h = blake3::Hasher::new();
+    h.update(b"HW_CLUSTER_TLS_BUNDLE_V1\0");
+    h.update(&bundle.bundle_epoch.to_le_bytes());
+    h.update(&(bundle.domains.len() as u32).to_le_bytes());
+    for d in &bundle.domains {
+        h.update(&(d.len() as u32).to_le_bytes());
+        h.update(d.as_bytes());
+    }
+    h.update(bundle.cert_chain_pem.as_bytes());
+    h.update(bundle.encrypted_key_pem_hex.as_bytes());
+    h.update(bundle.key_nonce_hex.as_bytes());
+    for (&nid, w) in &bundle.wrapped_cert_deks {
+        h.update(&nid.to_le_bytes());
+        h.update(w.as_bytes());
+    }
+    h.update(&bundle.issued_by_node_id.to_le_bytes());
+    h.update(&bundle.issued_at_ms.to_le_bytes());
+    h.update(&bundle.not_after_ms.to_le_bytes());
+    h.update(&bundle.renew_after_ms.to_le_bytes());
+    h.finalize().as_bytes().to_vec()
+}
+
 /// Deterministic command replicated through Mysticeti-BFT waves and applied sequentially.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StateMachineCmd {
@@ -480,6 +597,30 @@ pub enum CmdPayload {
         validator_node_id: u64,
         validator_sig: Vec<u8>,
     },
+    /// Core Validator-signed short-lived ACME challenge (`TLS-ALPN-01`, Route 53 `DNS-01`, or `HTTP-01`)
+    /// replicated across all `5 + K` nodes in `SPACE_ACME_CHALLENGES`.
+    UpsertAcmeChallenge {
+        record: AcmeChallengeRecord,
+        validator_sig: Vec<u8>,
+    },
+    /// Marks a Route 53 `DNS-01` challenge `INSYNC` after the AWS publisher node updates `Z_ACME_ONLY`.
+    MarkAcmeDnsChallengeReady {
+        challenge_id: String,
+        publisher_node_id: u64,
+        validator_sig: Vec<u8>,
+    },
+    /// Cleans up a completed ACME challenge from `SPACE_ACME_CHALLENGES`.
+    RemoveAcmeChallenge {
+        challenge_id: String,
+        validator_node_id: u64,
+        validator_sig: Vec<u8>,
+    },
+    /// Atomically publishes an `X25519`-sealed WebPKI TLS certificate bundle into `SPACE_TLS_CERTIFICATES`
+    /// for instant `0 ms` hot-reload across all Core Validators and Elastic Edge-Replicas.
+    UpsertClusterTlsBundle {
+        bundle: PersistedClusterTlsBundle,
+        validator_sig: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -565,6 +706,10 @@ pub enum CmdOutcome {
         trimmed_median_load_pct: u8,
         desired_elastic_replicas: u32,
         active_replicas: usize,
+    },
+    AcmeTlsUpdated {
+        lsn: u64,
+        bundle_epoch: u64,
     },
     Rejected {
         code: RejectCode,

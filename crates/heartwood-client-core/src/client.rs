@@ -160,10 +160,26 @@ impl HeartwoodClientCore {
                 let core_count = cluster.endpoints.len();
                 let elastic_count = active_endpoints.len().saturating_sub(core_count);
                 Ok(serde_json::json!({
+                    "topology_epoch": cluster.known_topology_epoch(),
                     "core_endpoint_count": core_count,
                     "elastic_endpoint_count": elastic_count,
                     "active_endpoints": active_endpoints,
+                    "endpoint_telemetry": cluster.endpoint_telemetry_snapshot(),
                     "draining_replica_ids": resp.get("draining_replica_ids").cloned().unwrap_or(serde_json::json!([])),
+                }))
+            }
+
+            // 1c. Inspect Live Client-Side Power-of-Two-Choices Load Balancer Telemetry (Zero RPCs!)
+            "cluster_lb_stats" => {
+                let cluster = self.get_cluster(req_u64(req, "cluster_handle")?)?;
+                let active_endpoints = cluster.active_endpoints();
+                let core_count = cluster.endpoints.len();
+                Ok(serde_json::json!({
+                    "topology_epoch": cluster.known_topology_epoch(),
+                    "core_endpoint_count": core_count,
+                    "elastic_endpoint_count": active_endpoints.len().saturating_sub(core_count),
+                    "active_endpoints": active_endpoints,
+                    "endpoint_telemetry": cluster.endpoint_telemetry_snapshot(),
                 }))
             }
 

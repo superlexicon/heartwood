@@ -60,6 +60,9 @@ use crate::hws_runtime::BUILTIN_ADMIN_KEY_RESET_ID;
 
 pub const HDR_POW_CHALLENGE: &str = "x-hw-pow-challenge";
 pub const HDR_POW_SOLUTION: &str = "x-hw-pow-solution";
+pub const HDR_TOPOLOGY_EPOCH: &str = "x-hw-topology-epoch";
+pub const HDR_NODE_LOAD_PCT: &str = "x-hw-node-load-pct";
+pub const HDR_NODE_DRAINING: &str = "x-hw-node-draining";
 
 const ADMIN_FAIL_RPS: f64 = 5.0;
 const ADMIN_FAIL_BURST: f64 = 10.0;
@@ -196,6 +199,9 @@ pub struct HttpSecurityState {
     inflight_requests: Arc<AtomicU64>,
     active_sse_streams: Arc<AtomicU64>,
     synthetic_load_override: Arc<RwLock<Option<u8>>>,
+    last_load_pct: Arc<AtomicU8>,
+    topology_epoch: Arc<AtomicU64>,
+    node_draining: Arc<AtomicBool>,
 }
 
 impl HttpSecurityState {
@@ -240,11 +246,29 @@ impl HttpSecurityState {
             inflight_requests: Arc::new(AtomicU64::new(0)),
             active_sse_streams: Arc::new(AtomicU64::new(0)),
             synthetic_load_override: Arc::new(RwLock::new(None)),
+            last_load_pct: Arc::new(AtomicU8::new(0)),
+            topology_epoch: Arc::new(AtomicU64::new(0)),
+            node_draining: Arc::new(AtomicBool::new(false)),
         }
     }
 
     pub fn set_synthetic_load_override(&self, pct: Option<u8>) {
-        *self.synthetic_load_override.write() = pct.map(|v| v.min(100));
+        let clamped = pct.map(|v| v.min(100));
+        *self.synthetic_load_override.write() = clamped;
+        if let Some(v) = clamped {
+            self.last_load_pct.store(v, Ordering::Release);
+        }
+    }
+
+    pub fn set_topology_hints(&self, epoch: u64, load_pct: u8, draining: bool) {
+        self.topology_epoch.store(epoch, Ordering::Release);
+        self.last_load_pct.store(load_pct.min(100), Ordering::Release);
+        self.node_draining.store(draining, Ordering::Release);
+    }
+
+    pub fn sync_topology_epoch_and_drain(&self, epoch: u64, draining: bool) {
+        self.topology_epoch.store(epoch, Ordering::Release);
+        self.node_draining.store(draining, Ordering::Release);
     }
 
     pub fn sample_and_reset_telemetry_window(&self) -> (u64, u64, u32, u32, Option<u8>) {
@@ -1188,6 +1212,24 @@ pub async fn security_headers_cors_and_ratelimit(
         );
     }
     apply_security_headers(&mut resp);
+    // Piggyback zero-polling cluster topology epoch, live node load %, and graceful drain hints!
+    {
+        let h = resp.headers_mut();
+        let topo_ep = sec.topology_epoch.load(Ordering::Acquire);
+        let load_pct = sec.last_load_pct.load(Ordering::Acquire);
+        if let Ok(hv) = HeaderValue::from_str(&topo_ep.to_string()) {
+            h.insert(header::HeaderName::from_static(HDR_TOPOLOGY_EPOCH), hv);
+        }
+        if let Ok(hv) = HeaderValue::from_str(&load_pct.to_string()) {
+            h.insert(header::HeaderName::from_static(HDR_NODE_LOAD_PCT), hv);
+        }
+        if sec.node_draining.load(Ordering::Acquire) {
+            h.insert(
+                header::HeaderName::from_static(HDR_NODE_DRAINING),
+                HeaderValue::from_static("1"),
+            );
+        }
+    }
     if let Some(ref origin) = origin_opt {
         if sec.is_origin_allowed(origin) {
             apply_cors_headers(&mut resp, origin);
@@ -1244,7 +1286,7 @@ fn apply_cors_headers(resp: &mut Response, origin: &str) {
     );
     h.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("x-commit-lsn, x-applied-lsn, x-hw-envelope-nonce, x-hw-envelope-sse, x-hw-pow-challenge"),
+        HeaderValue::from_static("x-commit-lsn, x-applied-lsn, x-hw-envelope-nonce, x-hw-envelope-sse, x-hw-pow-challenge, x-hw-topology-epoch, x-hw-node-load-pct, x-hw-node-draining"),
     );
 }
 

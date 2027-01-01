@@ -36,6 +36,7 @@ pub struct TonicMtlsMesh {
     identity: NodeMtlsIdentity,
     chunk_store: LocalChunkStore,
     channels: DashMap<String, Channel>,
+    forward_channels: DashMap<String, Channel>,
     bft_ref: OnceLock<Weak<MysticetiNode>>,
 }
 
@@ -50,6 +51,7 @@ impl TonicMtlsMesh {
             identity,
             chunk_store,
             channels: DashMap::new(),
+            forward_channels: DashMap::new(),
             bft_ref: OnceLock::new(),
         })
     }
@@ -86,6 +88,38 @@ impl TonicMtlsMesh {
             .await
             .map_err(|e| ConsensusError::Transport(format!("mTLS connect to {uri} failed: {e}")))?;
         self.channels.insert(uri, channel.clone());
+
+        Ok(ClusterMeshServiceClient::new(channel)
+            .max_decoding_message_size(64 * 1024 * 1024)
+            .max_encoding_message_size(64 * 1024 * 1024))
+    }
+
+    async fn forward_client_for_addr(
+        &self,
+        raw_addr: &str,
+    ) -> Result<ClusterMeshServiceClient<Channel>, ConsensusError> {
+        let uri = normalize_https_uri(raw_addr);
+        if let Some(ch) = self.forward_channels.get(&uri) {
+            return Ok(ClusterMeshServiceClient::new(ch.value().clone())
+                .max_decoding_message_size(64 * 1024 * 1024)
+                .max_encoding_message_size(64 * 1024 * 1024));
+        }
+
+        // `MysticetiNode::submit_write` waits up to 8s for BFT wave execution quorum under load;
+        // use a 10s RPC budget here so Elastic Replica write forwarding never aborts mid-commit.
+        let endpoint = Endpoint::from_shared(uri.clone())
+            .map_err(|e| ConsensusError::Transport(e.to_string()))?
+            .tls_config(self.identity.client_tls_config())
+            .map_err(|e| ConsensusError::Transport(e.to_string()))?
+            .connect_timeout(Duration::from_millis(500))
+            .timeout(Duration::from_secs(10))
+            .tcp_nodelay(true);
+
+        let channel = endpoint
+            .connect()
+            .await
+            .map_err(|e| ConsensusError::Transport(format!("mTLS connect to {uri} failed: {e}")))?;
+        self.forward_channels.insert(uri, channel.clone());
 
         Ok(ClusterMeshServiceClient::new(channel)
             .max_decoding_message_size(64 * 1024 * 1024)
@@ -391,7 +425,7 @@ impl DagTransport for TonicMtlsMesh {
         Box::pin(async move {
             let cmd_bincode = bincode::serialize(&cmd)
                 .map_err(|e| ConsensusError::Serialization(e.to_string()))?;
-            let mut client = self.client_for_addr(&peer.mesh_addr).await?;
+            let mut client = self.forward_client_for_addr(&peer.mesh_addr).await?;
             let resp = client
                 .forward_client_write(ForwardClientWriteRequest {
                     cmd_bincode,
@@ -399,7 +433,8 @@ impl DagTransport for TonicMtlsMesh {
                 })
                 .await
                 .map_err(|e| {
-                    self.channels.remove(&normalize_https_uri(&peer.mesh_addr));
+                    self.forward_channels
+                        .remove(&normalize_https_uri(&peer.mesh_addr));
                     ConsensusError::Transport(e.to_string())
                 })?
                 .into_inner();
