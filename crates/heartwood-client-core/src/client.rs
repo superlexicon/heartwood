@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use dashmap::DashMap;
 use futures_util::StreamExt;
-use heartwood_bft::{
+use crate::gov_types::{
     AccountFreezeCert, RollbackCert, RollbackMultisigPolicy, UpsertAdminRoleCert,
     verify_upsert_admin_role_cert,
 };
@@ -32,9 +32,31 @@ use heartwood_schema::{
 use parking_lot::Mutex;
 use reqwest::Method;
 use tokio::sync::oneshot;
-use uuid::Uuid;
 
 use crate::pfs::{PfsClusterTransport, current_ms};
+
+fn new_uuid_v7_str() -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        uuid::Uuid::now_v7().to_string()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use ring::rand::{SecureRandom, SystemRandom};
+        let ts_ms = current_ms();
+        let mut b = [0u8; 16];
+        let _ = SystemRandom::new().fill(&mut b[6..16]);
+        let ts_be = ts_ms.to_be_bytes();
+        b[0..6].copy_from_slice(&ts_be[2..8]);
+        b[6] = (b[6] & 0x0F) | 0x70; // RFC 9562 version 7
+        b[8] = (b[8] & 0x3F) | 0x80; // RFC 9562 variant 10xx
+        format!(
+            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+            b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+        )
+    }
+}
 use crate::vault::{
     ActiveSseSubscription, AdminVaultSession, DecryptedSseEventDto, SealedDeviceVaultPayload,
     UserVaultSession, ZeroizingSeed32, decode_recovery_backup_kit, encode_recovery_backup_kit,
@@ -129,12 +151,34 @@ impl HeartwoodClientCore {
                     }
                 }
                 let pinned_sa_policy = parse_pinned_superadmin_policy(req)?;
-                let transport = PfsClusterTransport::connect_with_policy(
+                let vhost = req
+                    .get("virtual_host_domain")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let target_app_id = req
+                    .get("app_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let mut dns_overrides = Vec::new();
+                if let Some(dns_obj) = req.get("dns_overrides").and_then(|v| v.as_object()) {
+                    for (host, ip_val) in dns_obj {
+                        if let Some(ip_str) = ip_val.as_str() {
+                            let ip: std::net::IpAddr = ip_str.parse().map_err(|_| {
+                                format!("Invalid IP '{ip_str}' for dns_overrides['{host}']")
+                            })?;
+                            dns_overrides.push((host.clone(), ip));
+                        }
+                    }
+                }
+                let transport = PfsClusterTransport::connect_with_app_options(
                     platform.clone(),
                     ca_pem,
                     endpoints.clone(),
                     roster,
                     pinned_sa_policy,
+                    vhost,
+                    target_app_id,
+                    &dns_overrides,
                 )
                 .await?;
                 let sess = transport.current_session();
@@ -205,7 +249,7 @@ impl HeartwoodClientCore {
                 )?;
 
                 // Generate Dual-Key pair (`device` + `recovery`) & 32-byte `UserDataKey` inside Rust CSPRNG
-                let account_uuid = Uuid::now_v7();
+                let account_uuid = new_uuid_v7_str();
                 let account_id = account_uuid.to_string();
                 let dev_seed = ZeroizingSeed32::generate()?;
                 let rec_seed = ZeroizingSeed32::generate()?;
@@ -241,7 +285,7 @@ impl HeartwoodClientCore {
 
                 // Sign Dual-Key Proof-of-Possession
                 let ts = current_ms();
-                let nonce = format!("reg-{}", Uuid::now_v7());
+                let nonce = format!("reg-{}", new_uuid_v7_str());
                 let proof = canonical_dual_key_proof_bytes(
                     &account_id,
                     &device_key_id,
@@ -470,7 +514,7 @@ impl HeartwoodClientCore {
                     .wrap_for_seed(&account_id, &new_device_key_id, &new_dev_seed.0)
                     .map_err(|e| e.to_string())?;
 
-                let add_nonce = format!("rec-add-{}", Uuid::now_v7());
+                let add_nonce = format!("rec-add-{}", new_uuid_v7_str());
                 let add_ts = current_ms();
                 let (_, new_pop_sig) = sign_digest_with_seed(
                     &new_dev_seed.0,
@@ -760,7 +804,7 @@ impl HeartwoodClientCore {
             "create_wallet" => {
                 let sess = self.get_user(req_u64(req, "session_handle")?)?;
                 let wallet_id = opt_str(req, "wallet_id")
-                    .unwrap_or_else(|| Uuid::now_v7().to_string());
+                    .unwrap_or_else(new_uuid_v7_str);
                 let label = req_str(req, "label")?;
                 let memo = req_str(req, "memo")?;
                 let initial_balance = req
@@ -893,7 +937,7 @@ impl HeartwoodClientCore {
                 let served_bg = served_by.clone();
                 let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
 
-                tokio::spawn(async move {
+                let sse_fut = async move {
                     let mut byte_stream = resp.bytes_stream();
                     let mut buf = String::new();
                     loop {
@@ -926,7 +970,11 @@ impl HeartwoodClientCore {
                             }
                         }
                     }
-                });
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                tokio::spawn(sse_fut);
+                #[cfg(target_arch = "wasm32")]
+                wasm_bindgen_futures::spawn_local(sse_fut);
 
                 *sess.sse.lock() = Some(ActiveSseSubscription {
                     stream_name: "my_wallets".to_string(),
@@ -1321,7 +1369,7 @@ impl HeartwoodClientCore {
                 let adm = self.get_admin(req_u64(req, "admin_handle")?)?;
                 let account_id = req_str(req, "account_id")?;
                 let reason = req_str(req, "reason")?;
-                let nonce = format!("fz-{}", Uuid::now_v7());
+                let nonce = format!("fz-{}", new_uuid_v7_str());
                 let exp = current_ms() + 60_000;
                 let cert = AccountFreezeCert {
                     principal_id: account_id,
@@ -1353,7 +1401,7 @@ impl HeartwoodClientCore {
                 let sa2 = self.get_admin(req_u64(req, "superadmin_handle_2")?)?;
                 let account_id = req_str(req, "account_id")?;
                 let reason = req_str(req, "reason")?;
-                let nonce = format!("ufz-{}", Uuid::now_v7());
+                let nonce = format!("ufz-{}", new_uuid_v7_str());
                 let exp = current_ms() + 60_000;
                 let cert = AccountFreezeCert {
                     principal_id: account_id.clone(),
@@ -1407,7 +1455,7 @@ impl HeartwoodClientCore {
                 let target_lsn = req_u64(req, "target_lsn")?;
                 let expected_head_lsn = req_u64(req, "expected_head_lsn")?;
                 let reason = req_str(req, "reason")?;
-                let nonce = format!("rb-{}", Uuid::now_v7());
+                let nonce = format!("rb-{}", new_uuid_v7_str());
                 let exp = current_ms() + 60_000;
                 let cert = RollbackCert {
                     target_lsn,
@@ -1598,7 +1646,7 @@ fn make_user_pfs_signer(
     seed: &[u8; 32],
     sign_bytes: &[u8],
 ) -> PfsHeaderSigner {
-    let nonce = Uuid::now_v7().to_string();
+    let nonce = new_uuid_v7_str();
     let ts = current_ms();
     make_user_pfs_signer_fixed(
         endpoint_id,
@@ -1653,7 +1701,7 @@ fn make_admin_pfs_signer(
     adm: &Arc<AdminVaultSession>,
     sign_bytes: &[u8],
 ) -> PfsHeaderSigner {
-    let nonce = Uuid::now_v7().to_string();
+    let nonce = new_uuid_v7_str();
     let ts = current_ms();
     let ep = endpoint_id.to_string();
     let adm_c = Arc::clone(adm);

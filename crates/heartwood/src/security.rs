@@ -239,7 +239,7 @@ pub struct HttpSecurityState {
     synthetic_load_override: Arc<RwLock<Option<u8>>>,
     last_load_pct: Arc<AtomicU8>,
     topology_epoch: Arc<AtomicU64>,
-    node_draining: Arc<AtomicBool>,
+    pub(crate) node_draining: Arc<AtomicBool>,
 }
 
 impl HttpSecurityState {
@@ -741,7 +741,7 @@ impl RollbackCertVerifier for BftRollbackCertVerifier {
         // Allow active operational admins holding `"accounts:freeze"` to trigger emergency freeze (`freeze == true`),
         // while `unfreeze` (`freeze == false`) strictly requires `M`-of-`N` superadmins!
         let snap = self.target_db().storage().latest_snapshot();
-        let roles_map = HeartwoodDatabase::read_all_admin_roles_on(&*snap, None);
+        let roles_map = self.target_db().cached_admin_roles();
         let accounts = HeartwoodDatabase::read_all_admin_accounts_on(&*snap, None);
         let extra_freezers: Vec<[u8; 32]> = accounts
             .values()
@@ -1154,7 +1154,7 @@ pub fn verify_signed_admin_headers(
     verify_ed25519_digest(&admin.ed25519_pubkey, &digest, &sig_bytes)
         .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?;
 
-    let roles_map = HeartwoodDatabase::read_all_admin_roles_on(&*snap, None);
+    let roles_map = db.cached_admin_roles();
     if !admin.satisfies_auth(&roles_map, any_roles, required_perms) {
         return Err((
             StatusCode::FORBIDDEN,
@@ -1269,7 +1269,7 @@ pub fn verify_signed_service_headers(
     verify_ed25519_digest(&svc.ed25519_pubkey, &digest, &sig_bytes)
         .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?;
 
-    let s_roles = HeartwoodDatabase::read_all_service_roles_on(&*snap, None);
+    let s_roles = db.cached_service_roles();
     if let Some(is_mut) = endpoint_is_mutation {
         svc.satisfies_endpoint_auth(&s_roles, is_mut, any_roles, required_perms)
             .map_err(|msg| (StatusCode::FORBIDDEN, msg))?;
@@ -2084,7 +2084,7 @@ pub fn rollback_admin_router(
                     };
                     let extra_freezers: Vec<[u8; 32]> = {
                         let snap = db.storage().latest_snapshot();
-                        let roles_map = HeartwoodDatabase::read_all_admin_roles_on(&*snap, None);
+                        let roles_map = db.cached_admin_roles();
                         let accounts = HeartwoodDatabase::read_all_admin_accounts_on(&*snap, None);
                         accounts
                             .values()
@@ -2548,8 +2548,7 @@ pub fn rollback_admin_router(
                     ) {
                         return (st, Json(serde_json::json!({ "error": msg }))).into_response();
                     }
-                    let snap = db.storage().latest_snapshot();
-                    let s_roles = HeartwoodDatabase::read_all_service_roles_on(&*snap, None);
+                    let s_roles = db.cached_service_roles();
                     match db.list_service_accounts() {
                         Ok(list) => {
                             let safe: Vec<serde_json::Value> = list

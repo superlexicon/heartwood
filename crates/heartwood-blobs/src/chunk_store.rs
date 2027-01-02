@@ -86,6 +86,49 @@ impl PeerChunkMesh for LocalOnlyChunkMesh {
     }
 }
 
+/// Vault-slot-namespaced `PeerChunkMesh` adapter (`v<slot_id>:<blake3_hex>`) routing mTLS quorum
+/// chunk push/pull operations into an isolated per-vault `LocalChunkStore` (`data/apps/<vault>/blob_chunks`)
+/// so sibling hosted vaults never share `.chk` files or `BlobPinRecord` maps.
+pub struct ScopedPeerChunkMesh {
+    pub slot_id: u16,
+    pub inner: Arc<dyn PeerChunkMesh>,
+}
+
+impl PeerChunkMesh for ScopedPeerChunkMesh {
+    fn self_node_id(&self) -> u64 {
+        self.inner.self_node_id()
+    }
+
+    fn active_storage_nodes(&self) -> Vec<u64> {
+        self.inner.active_storage_nodes()
+    }
+
+    fn push_encrypted_chunk<'a>(
+        &'a self,
+        target_node_id: u64,
+        blake3_hex: &'a str,
+        encrypted_bytes: Vec<u8>,
+    ) -> BoxChunkFuture<'a, Result<(), ChunkStoreError>> {
+        let scoped_key = format!("v{}:{blake3_hex}", self.slot_id);
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            inner
+                .push_encrypted_chunk(target_node_id, &scoped_key, encrypted_bytes)
+                .await
+        })
+    }
+
+    fn pull_encrypted_chunk<'a>(
+        &'a self,
+        source_node_id: u64,
+        blake3_hex: &'a str,
+    ) -> BoxChunkFuture<'a, Result<Option<Vec<u8>>, ChunkStoreError>> {
+        let scoped_key = format!("v{}:{blake3_hex}", self.slot_id);
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move { inner.pull_encrypted_chunk(source_node_id, &scoped_key).await })
+    }
+}
+
 /// Content-addressed (`BLAKE3`) local disk chunk store with `ChaCha20-Poly1305` encryption at rest.
 ///
 /// Ciphertext wire format on disk & over mTLS peer sync:
@@ -325,6 +368,16 @@ impl LocalChunkStore {
 
     pub fn has_chunk(&self, blake3_hex: &str) -> bool {
         self.chunk_path(blake3_hex).exists()
+    }
+
+    /// Returns the exact plaintext byte length of a locally stored encrypted `.chk` envelope
+    /// (`file_len - (12-byte nonce + 16-byte Poly1305 tag)`) via `O(1)` `fs::metadata` without
+    /// reading or decrypting the chunk payload.
+    pub fn local_plaintext_len(&self, blake3_hex: &str) -> Option<u64> {
+        std::fs::metadata(self.chunk_path(blake3_hex))
+            .ok()?
+            .len()
+            .checked_sub(12 + 16)
     }
 
     pub fn delete_chunk(&self, blake3_hex: &str) -> Result<bool, ChunkStoreError> {

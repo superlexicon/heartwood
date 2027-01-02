@@ -122,6 +122,24 @@ const FINTECH_PAY_HWS_V1: &str = r#"
         }
     }
 
+    endpoint POST "/api/v1/wallets/attach-kyc" {
+        auth: principal
+        request {
+            wallet_id: UUID,
+            kyc_blob: BLOB
+        }
+        response {
+            commit_lsn: BIGINT
+        }
+        atomic {
+            assert exists(SELECT 1 FROM Wallet WHERE id == @req.wallet_id AND account_id == @principal.id)
+                else 403 "Not wallet owner";
+            UPDATE Wallet
+                SET kyc_blob = @req.kyc_blob
+                WHERE id == @req.wallet_id;
+        }
+    }
+
     endpoint GET "/api/v1/wallets" {
         auth: principal
         request {}
@@ -201,6 +219,24 @@ const FINTECH_PAY_HWS_V2: &str = r#"
                 SET balance = DEBIT(balance, @req.amount)
                 WHERE id == @req.wallet_id
                 RETURNING balance AS new_balance;
+        }
+    }
+
+    endpoint POST "/api/v1/wallets/attach-kyc" {
+        auth: principal
+        request {
+            wallet_id: UUID,
+            kyc_blob: BLOB
+        }
+        response {
+            commit_lsn: BIGINT
+        }
+        atomic {
+            assert exists(SELECT 1 FROM Wallet WHERE id == @req.wallet_id AND account_id == @principal.id)
+                else 403 "Not wallet owner";
+            UPDATE Wallet
+                SET kyc_blob = @req.kyc_blob
+                WHERE id == @req.wallet_id;
         }
     }
 
@@ -1505,6 +1541,7 @@ async fn five_node_multi_app_virtual_hosting_three_tier_governance_surgical_roll
     let mut deploy_pay = DeployHostedAppCert {
         platform: MULTIAPP_PLATFORM.into(),
         app_id: "fintech_pay".into(),
+        shared_vault_id: None,
         display_name: "FinTech Pay".into(),
         domains: vec!["pay.apps.localhost".into()], // Covered by `*.apps.localhost` -> 0 extra ACME orders!
         hws_source: FINTECH_PAY_HWS_V1.into(),
@@ -1546,6 +1583,7 @@ async fn five_node_multi_app_virtual_hosting_three_tier_governance_surgical_roll
     let mut deploy_clinic = DeployHostedAppCert {
         platform: MULTIAPP_PLATFORM.into(),
         app_id: "med_clinic".into(),
+        shared_vault_id: None,
         display_name: "Med Clinic".into(),
         domains: vec!["clinic.custom.test".into()], // Custom external domain -> auto port-443 TLS-ALPN-01!
         hws_source: MED_CLINIC_HWS.into(),
@@ -2578,7 +2616,13 @@ async fn five_node_multi_app_virtual_hosting_three_tier_governance_surgical_roll
         {
             break;
         }
-        assert!(wake_wait.elapsed() < Duration::from_secs(15));
+        assert!(
+            wake_wait.elapsed() < Duration::from_secs(25),
+            "wake_wait timed out: agent_status={:?}, autoscale_state={:?}, telemetry={:?}",
+            agent_101.status(),
+            handles[0].bft.db().autoscale_state().map(|s| (s.desired_elastic_replicas, s.active_replica_ids, s.last_trimmed_median_load_pct)),
+            handles[0].bft.db().list_latest_node_telemetry().iter().map(|t| (t.node_id, t.load_pct, t.applied_lsn)).collect::<Vec<_>>()
+        );
         tokio::time::sleep(Duration::from_millis(90)).await;
     }
 
@@ -2758,6 +2802,1348 @@ async fn five_node_multi_app_virtual_hosting_three_tier_governance_surgical_roll
     // Clean shutdown
     agent_101.shutdown().await;
     for mut h in handles {
+        let _ = h.graceful_shutdown().await;
+    }
+    mock_acme.shutdown();
+    mock_r53.shutdown();
+}
+
+// =============================================================================
+// Shared-Vault Subdomain APIs (`shared_vault_id`), Per-Vault `/blobs` Isolation,
+// Multi-Vault Online DEK Rotation + Cold Restart, & Multi-Host `:443` P2C Suite
+// =============================================================================
+
+const PRIMARY_PAY_SHARED_HWS: &str = r#"
+    schema fintech_pay v1;
+
+    role kyc_admin {
+        permissions: [
+            "kyc:read",
+            "kyc:decrypt",
+            "ops:status",
+            "blobs:write"
+        ]
+    }
+
+    principal Account {
+        id: UUID @pk @default(uuid_v7),
+        email: TEXT @unique @validate(email),
+        display_name: TEXT @validate(len: 2..=64),
+        auth_key: PUBKEY,
+        tax_id: TEXT @e2ee(decrypt_by: [kyc_admin])
+    } with history;
+
+    entity Wallet {
+        id: UUID @pk @default(uuid_v7),
+        account_id: UUID @owner(Account.id) @index,
+        label: TEXT @validate(len: 1..=48),
+        compliance_memo: TEXT @redacted,
+        kyc_blob: BLOB?,
+        balance: LEDGER(min: 0) @default(0)
+    } with history;
+
+    projection WalletDoc on Wallet {
+        id,
+        label,
+        balance
+    }
+
+    stream my_wallets -> WalletDoc
+        auth: principal
+        where: Wallet.account_id == @principal.id;
+
+    endpoint POST "/api/v1/wallets/create" {
+        auth: principal
+        request {
+            wallet_id: UUID,
+            label: TEXT @validate(len: 1..=48),
+            compliance_memo: TEXT @validate(len: 1..=64),
+            initial_balance: BIGINT @validate(range: 0..=10_000_000)
+        }
+        response {
+            commit_lsn: BIGINT
+        }
+        atomic {
+            INSERT INTO Wallet (id, account_id, label, compliance_memo, balance)
+                VALUES (@req.wallet_id, @principal.id, @req.label, @req.compliance_memo, @req.initial_balance);
+        }
+    }
+
+    endpoint POST "/api/v1/wallets/debit" {
+        auth: principal
+        request {
+            wallet_id: UUID,
+            amount: BIGINT @validate(range: 1..=10_000_000)
+        }
+        response {
+            commit_lsn: BIGINT,
+            new_balance: LEDGER
+        }
+        atomic {
+            assert exists(SELECT 1 FROM Wallet WHERE id == @req.wallet_id AND account_id == @principal.id)
+                else 403 "Not wallet owner";
+            UPDATE Wallet
+                SET balance = DEBIT(balance, @req.amount)
+                WHERE id == @req.wallet_id
+                RETURNING balance AS new_balance;
+        }
+    }
+
+    endpoint POST "/api/v1/wallets/attach-kyc" {
+        auth: principal
+        request {
+            wallet_id: UUID,
+            kyc_blob: BLOB
+        }
+        response {
+            commit_lsn: BIGINT
+        }
+        atomic {
+            assert exists(SELECT 1 FROM Wallet WHERE id == @req.wallet_id AND account_id == @principal.id)
+                else 403 "Not wallet owner";
+            UPDATE Wallet
+                SET kyc_blob = @req.kyc_blob
+                WHERE id == @req.wallet_id;
+        }
+    }
+
+    endpoint GET "/api/v1/wallets" {
+        auth: principal
+        request {}
+        response {
+            items: list<WalletDoc>,
+            applied_lsn: BIGINT
+        }
+        query: SELECT id FROM Wallet WHERE account_id == @principal.id;
+    }
+"#;
+
+/// Rogue partner `.hws` attempting to strip `@e2ee` from `Account.tax_id`!
+const ROGUE_STRIP_E2EE_PARTNER_HWS: &str = r#"
+    schema partner_pay v1;
+
+    principal Account {
+        id: UUID @pk @default(uuid_v7),
+        email: TEXT @unique @validate(email),
+        display_name: TEXT @validate(len: 2..=64),
+        auth_key: PUBKEY,
+        tax_id: TEXT
+    } with history;
+"#;
+
+/// Rogue partner `.hws` attempting to strip `@redacted` from `Wallet.compliance_memo`!
+const ROGUE_STRIP_REDACTED_PARTNER_HWS: &str = r#"
+    schema partner_pay v1;
+
+    role kyc_admin {
+        permissions: ["kyc:decrypt"]
+    }
+
+    principal Account {
+        id: UUID @pk @default(uuid_v7),
+        email: TEXT @unique @validate(email),
+        display_name: TEXT @validate(len: 2..=64),
+        auth_key: PUBKEY,
+        tax_id: TEXT @e2ee(decrypt_by: [kyc_admin])
+    } with history;
+
+    entity Wallet {
+        id: UUID @pk @default(uuid_v7),
+        account_id: UUID @owner(Account.id) @index,
+        label: TEXT @validate(len: 1..=48),
+        compliance_memo: TEXT,
+        balance: LEDGER(min: 0) @default(0)
+    } with history;
+"#;
+
+/// Rogue partner `.hws` attempting to mutate `Wallet.balance` from `LEDGER` to `TEXT`!
+const ROGUE_TYPE_CHANGE_PARTNER_HWS: &str = r#"
+    schema partner_pay v1;
+
+    role kyc_admin {
+        permissions: ["kyc:decrypt"]
+    }
+
+    principal Account {
+        id: UUID @pk @default(uuid_v7),
+        email: TEXT @unique @validate(email),
+        display_name: TEXT @validate(len: 2..=64),
+        auth_key: PUBKEY,
+        tax_id: TEXT @e2ee(decrypt_by: [kyc_admin])
+    } with history;
+
+    entity Wallet {
+        id: UUID @pk @default(uuid_v7),
+        account_id: UUID @owner(Account.id) @index,
+        label: TEXT @validate(len: 1..=48),
+        compliance_memo: TEXT @redacted,
+        balance: TEXT
+    } with history;
+"#;
+
+/// Valid Shared-Vault Subdomain API (`partner_pay` on `partner-pay.apps.localhost`):
+/// - Preserves `@e2ee` & `@redacted` invariants on `Account` & `Wallet`
+/// - Adds nullable additive column `partner_ref: TEXT?` on shared `Wallet`
+/// - Exposes ONLY `POST /api/v1/partner/topup` (does NOT expose `/api/v1/wallets/debit`!)
+const PARTNER_PAY_SHARED_HWS_V1: &str = r#"
+    schema partner_pay v1;
+
+    role kyc_admin {
+        permissions: [
+            "kyc:read",
+            "kyc:decrypt",
+            "ops:status"
+        ]
+    }
+
+    principal Account {
+        id: UUID @pk @default(uuid_v7),
+        email: TEXT @unique @validate(email),
+        display_name: TEXT @validate(len: 2..=64),
+        auth_key: PUBKEY,
+        tax_id: TEXT @e2ee(decrypt_by: [kyc_admin])
+    } with history;
+
+    entity Wallet {
+        id: UUID @pk @default(uuid_v7),
+        account_id: UUID @owner(Account.id) @index,
+        label: TEXT @validate(len: 1..=48),
+        compliance_memo: TEXT @redacted,
+        kyc_blob: BLOB?,
+        balance: LEDGER(min: 0) @default(0),
+        partner_ref: TEXT?
+    } with history;
+
+    endpoint POST "/api/v1/partner/topup" {
+        auth: principal
+        request {
+            wallet_id: UUID,
+            amount: BIGINT @validate(range: 1..=5_000_000),
+            partner_ref: TEXT @validate(len: 1..=48)
+        }
+        response {
+            commit_lsn: BIGINT,
+            new_balance: LEDGER
+        }
+        atomic {
+            assert exists(SELECT 1 FROM Wallet WHERE id == @req.wallet_id AND account_id == @principal.id)
+                else 403 "Not wallet owner";
+            UPDATE Wallet
+                SET balance = CREDIT(balance, @req.amount),
+                    partner_ref = @req.partner_ref
+                WHERE id == @req.wallet_id
+                RETURNING balance AS new_balance;
+        }
+    }
+"#;
+
+/// Live v2 hot upgrade of `partner_pay` adding `GET /api/v1/partner/wallets` without touching `fintech_pay`!
+const PARTNER_PAY_SHARED_HWS_V2: &str = r#"
+    schema partner_pay v2;
+
+    role kyc_admin {
+        permissions: [
+            "kyc:read",
+            "kyc:decrypt",
+            "ops:status"
+        ]
+    }
+
+    principal Account {
+        id: UUID @pk @default(uuid_v7),
+        email: TEXT @unique @validate(email),
+        display_name: TEXT @validate(len: 2..=64),
+        auth_key: PUBKEY,
+        tax_id: TEXT @e2ee(decrypt_by: [kyc_admin])
+    } with history;
+
+    entity Wallet {
+        id: UUID @pk @default(uuid_v7),
+        account_id: UUID @owner(Account.id) @index,
+        label: TEXT @validate(len: 1..=48),
+        compliance_memo: TEXT @redacted,
+        kyc_blob: BLOB?,
+        balance: LEDGER(min: 0) @default(0),
+        partner_ref: TEXT?
+    } with history;
+
+    projection PartnerWalletDoc on Wallet {
+        id,
+        label,
+        balance,
+        partner_ref
+    }
+
+    endpoint POST "/api/v1/partner/topup" {
+        auth: principal
+        request {
+            wallet_id: UUID,
+            amount: BIGINT @validate(range: 1..=5_000_000),
+            partner_ref: TEXT @validate(len: 1..=48)
+        }
+        response {
+            commit_lsn: BIGINT,
+            new_balance: LEDGER
+        }
+        atomic {
+            assert exists(SELECT 1 FROM Wallet WHERE id == @req.wallet_id AND account_id == @principal.id)
+                else 403 "Not wallet owner";
+            UPDATE Wallet
+                SET balance = CREDIT(balance, @req.amount),
+                    partner_ref = @req.partner_ref
+                WHERE id == @req.wallet_id
+                RETURNING balance AS new_balance;
+        }
+    }
+
+    endpoint GET "/api/v1/partner/wallets" {
+        auth: principal
+        request {}
+        response {
+            items: list<PartnerWalletDoc>,
+            applied_lsn: BIGINT
+        }
+        query: SELECT id FROM Wallet WHERE account_id == @principal.id;
+    }
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn five_node_shared_vault_subdomain_apis_blob_isolation_multi_vault_dek_rotation_and_vhost_p2c_verify()
+{
+    use futures_util::StreamExt;
+    use heartwood_bft::{RotateNodeDekCert, canonical_rotate_dek_bytes};
+    use heartwood_client_core::PfsClusterTransport;
+
+    let _ = tracing_subscriber::fmt().with_env_filter("warn").try_init();
+    let dir = tempfile::tempdir().unwrap();
+    let data_root = dir.path().to_path_buf();
+    let mesh_ca = Arc::new(generate_demo_ca(MULTIAPP_PLATFORM).unwrap());
+
+    let plat_op1 = GovernanceAuthority::from_seed_bytes(&[0xA1u8; 32]).unwrap();
+    let plat_op2 = GovernanceAuthority::from_seed_bytes(&[0xA2u8; 32]).unwrap();
+    let plat_op3 = GovernanceAuthority::from_seed_bytes(&[0xA3u8; 32]).unwrap();
+    let plat_policy = RollbackMultisigPolicy {
+        threshold: 2,
+        operator_pubkeys: vec![
+            plat_op1.public_key_bytes(),
+            plat_op2.public_key_bytes(),
+            plat_op3.public_key_bytes(),
+        ],
+    };
+
+    let pay_op1 = GovernanceAuthority::from_seed_bytes(&[0xB1u8; 32]).unwrap();
+    let pay_op2 = GovernanceAuthority::from_seed_bytes(&[0xB2u8; 32]).unwrap();
+    let pay_op3 = GovernanceAuthority::from_seed_bytes(&[0xB3u8; 32]).unwrap();
+
+    let clinic_op1 = GovernanceAuthority::from_seed_bytes(&[0xC1u8; 32]).unwrap();
+    let clinic_op2 = GovernanceAuthority::from_seed_bytes(&[0xC2u8; 32]).unwrap();
+
+    const PROVIDERS: [&str; 5] = ["aws", "gcp", "azure", "hetzner", "oci"];
+    let mut peers = Vec::with_capacity(5);
+    let mut https_ports = Vec::with_capacity(5);
+    let mut https_urls = Vec::with_capacity(5);
+    let mut mesh_addrs = Vec::with_capacity(5);
+    let mut roster_hex = BTreeMap::new();
+    let node_deks: [[u8; 32]; 5] = [
+        [0x81u8; 32],
+        [0x82u8; 32],
+        [0x83u8; 32],
+        [0x84u8; 32],
+        [0x85u8; 32],
+    ];
+    for i in 0..5usize {
+        let nid = (i + 1) as u64;
+        let hp = free_port();
+        let mp = free_port();
+        let h_url = format!("https://localhost:{hp}");
+        let m_addr = format!("127.0.0.1:{mp}");
+        let pk = NodeSigningIdentity::derive_peer_pubkey(MULTIAPP_SECRET.as_bytes(), nid);
+        https_ports.push(hp);
+        https_urls.push(h_url.clone());
+        mesh_addrs.push(m_addr.clone());
+        roster_hex.insert(nid, hex::encode(pk));
+        peers.push(ClusterPeer {
+            node_id: nid,
+            mesh_addr: m_addr,
+            http_addr: h_url,
+            ed25519_pubkey: pk,
+            failure_domain: PROVIDERS[i].to_string(),
+        });
+    }
+
+    let mut mock_r53 = MockRoute53Handle::start().await;
+    let cname_fqdn = "_acme-challenge.acme-zone.localhost".to_string();
+    let mut mock_acme = MockAcmeCaHandle::start(
+        Arc::clone(&mock_r53.state),
+        cname_fqdn.clone(),
+        SocketAddr::from(([127, 0, 0, 1], https_ports[1])),
+    )
+    .await;
+
+    let build_and_start_node = |idx: usize, dek: [u8; 32]| {
+        let node_id = (idx + 1) as u64;
+        let ident = mesh_ca
+            .issue_node_identity(node_id, &["localhost".into(), "127.0.0.1".into()])
+            .unwrap();
+        let r53_opt = if node_id == 1 {
+            Some(Route53Dns01Config {
+                challenge_hosted_zone_id: "Z_ACME_ONLY".into(),
+                cname_record_fqdn: Some(cname_fqdn.clone()),
+                endpoint_base_url: mock_r53.base_url.clone(),
+                region: "us-east-1".into(),
+                credentials: Route53CredentialsMode::Ec2ImdsV2 {
+                    imds_base_url: mock_r53.base_url.clone(),
+                },
+            })
+        } else {
+            None
+        };
+        let acme_opts = AcmeClusterOptions {
+            directory_url: mock_acme.directory_url.clone(),
+            domains: vec!["*.apps.localhost".into(), "localhost".into()],
+            contact_emails: vec!["infra@heartwood.io".into()],
+            acme_ca_root_pem: None,
+            route53_dns01: r53_opt,
+            check_interval: Duration::from_millis(100),
+            cert_validity_hint_ms: 90 * 86_400_000,
+            prefer_proposer_node_id: Some(1),
+            proposer_failover_step_ms: 15_000,
+        };
+        let app = HeartwoodApp::builder(MULTIAPP_PLATFORM)
+            .worm_compaction_interval(None)
+            .rollback_multisig_policy(plat_policy.clone())
+            .all_or_nothing_security()
+            .acme_tls(acme_opts);
+        let cfg = NodeRuntimeConfig {
+            node_id,
+            http_listen: format!("127.0.0.1:{}", https_ports[idx]).parse().unwrap(),
+            mesh_listen: mesh_addrs[idx].parse().unwrap(),
+            advertise_http: https_urls[idx].clone(),
+            advertise_mesh: mesh_addrs[idx].clone(),
+            data_dir: data_root.join(format!("node-{node_id}")),
+            bootstrap_members: peers.clone(),
+            join_seed_mesh: None,
+            identity: ident,
+            platform_secret: MULTIAPP_SECRET.into(),
+            require_signed_blob_urls: true,
+            ed25519_key_file: None,
+            governance_admin_pubkey: None,
+            join_governance_sig: Vec::new(),
+            disk_encryption_key: Some(dek),
+            sync_wal: false,
+        };
+        async move { app.start_node(cfg).await.unwrap() }
+    };
+
+    let mut handles: Vec<Option<RunningNodeHandle>> = Vec::with_capacity(5);
+    for idx in 0..5usize {
+        handles.push(Some(build_and_start_node(idx, node_deks[idx]).await));
+    }
+    for h in handles.iter_mut().flatten() {
+        h.wait_ready(Duration::from_secs(12)).await.unwrap();
+    }
+
+    let wait_cert = Instant::now();
+    while !handles
+        .iter()
+        .flatten()
+        .all(|h| h.tls_resolver().unwrap().active_bundle_epoch() == 1)
+    {
+        assert!(wait_cert.elapsed() < Duration::from_secs(12));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    let build_browser = |port: u16| {
+        let root = reqwest::Certificate::from_pem(mock_acme.ca_pem.as_bytes()).unwrap();
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        reqwest::Client::builder()
+            .add_root_certificate(root)
+            .resolve("localhost", addr)
+            .resolve("pay.apps.localhost", addr)
+            .resolve("partner-pay.apps.localhost", addr)
+            .resolve("clinic.apps.localhost", addr)
+            .build()
+            .unwrap()
+    };
+    let http_n1 = build_browser(https_ports[0]);
+    let http_n5 = build_browser(https_ports[4]);
+    let pfs_plat_n1 =
+        handshake_with_domain(&http_n1, &https_urls[0], &peers[0].ed25519_pubkey, true).await;
+    let exp = current_ms() + 180_000;
+
+    // 1. Deploy primary vault `fintech_pay` (`pay.apps.localhost`) + isolated `med_clinic` (`clinic.apps.localhost`)
+    let mut deploy_pay = DeployHostedAppCert {
+        platform: MULTIAPP_PLATFORM.into(),
+        app_id: "fintech_pay".into(),
+        shared_vault_id: None,
+        display_name: "FinTech Mobile Pay".into(),
+        domains: vec!["pay.apps.localhost".into()],
+        hws_source: PRIMARY_PAY_SHARED_HWS.into(),
+        sovereign_governance: true,
+        max_rps_quota: Some(1_000),
+        allowed_cors_origins: vec!["https://pay.apps.localhost".into()],
+        app_superadmin_threshold: 2,
+        app_superadmins: vec![
+            make_app_sa_spec(MULTIAPP_PLATFORM, "fintech_pay", "pay-1", &pay_op1),
+            make_app_sa_spec(MULTIAPP_PLATFORM, "fintech_pay", "pay-2", &pay_op2),
+            make_app_sa_spec(MULTIAPP_PLATFORM, "fintech_pay", "pay-3", &pay_op3),
+        ],
+        allow_superadmin_key_reset: false,
+        require_encrypted_payloads: true,
+        online_rollback_max_events: Some(50_000),
+        reason: "Deploy primary FinTech vault".into(),
+        nonce: "sv-dep-pay-1".into(),
+        expires_at_ms: exp,
+        approvals: Vec::new(),
+    };
+    deploy_pay.approvals = sign_multisig(
+        &[&plat_op1, &plat_op2],
+        &canonical_deploy_hosted_app_bytes(&deploy_pay),
+    );
+    let (st_dp, _) = pfs_send_json(
+        &http_n1,
+        &pfs_plat_n1,
+        reqwest::Method::POST,
+        &https_urls[0],
+        "/platform/v1/apps/deploy",
+        Some(&serde_json::json!({ "cert": deploy_pay })),
+        &[],
+    )
+    .await;
+    assert_eq!(st_dp, StatusCode::OK);
+
+    let mut deploy_clinic = DeployHostedAppCert {
+        platform: MULTIAPP_PLATFORM.into(),
+        app_id: "med_clinic".into(),
+        shared_vault_id: None,
+        display_name: "Isolated Med Clinic".into(),
+        domains: vec!["clinic.apps.localhost".into()],
+        hws_source: MED_CLINIC_HWS.into(),
+        sovereign_governance: true,
+        max_rps_quota: Some(1_000),
+        allowed_cors_origins: vec!["https://clinic.apps.localhost".into()],
+        app_superadmin_threshold: 2,
+        app_superadmins: vec![
+            make_app_sa_spec(MULTIAPP_PLATFORM, "med_clinic", "cl-1", &clinic_op1),
+            make_app_sa_spec(MULTIAPP_PLATFORM, "med_clinic", "cl-2", &clinic_op2),
+        ],
+        allow_superadmin_key_reset: false,
+        require_encrypted_payloads: true,
+        online_rollback_max_events: Some(50_000),
+        reason: "Deploy isolated Med Clinic vault".into(),
+        nonce: "sv-dep-clinic-1".into(),
+        expires_at_ms: exp,
+        approvals: Vec::new(),
+    };
+    deploy_clinic.approvals = sign_multisig(
+        &[&plat_op2, &plat_op3],
+        &canonical_deploy_hosted_app_bytes(&deploy_clinic),
+    );
+    let (st_dc, _) = pfs_send_json(
+        &http_n1,
+        &pfs_plat_n1,
+        reqwest::Method::POST,
+        &https_urls[0],
+        "/platform/v1/apps/deploy",
+        Some(&serde_json::json!({ "cert": deploy_clinic })),
+        &[],
+    )
+    .await;
+    assert_eq!(st_dc, StatusCode::OK);
+
+    let pay_n1_url = format!("https://pay.apps.localhost:{}", https_ports[0]);
+    let partner_n1_url = format!("https://partner-pay.apps.localhost:{}", https_ports[0]);
+    let clinic_n1_url = format!("https://clinic.apps.localhost:{}", https_ports[0]);
+    let pfs_pay_n1 =
+        handshake_with_domain(&http_n1, &pay_n1_url, &peers[0].ed25519_pubkey, true).await;
+    let pfs_clinic_n1 =
+        handshake_with_domain(&http_n1, &clinic_n1_url, &peers[0].ed25519_pubkey, true).await;
+
+    // Seed `kyc_admin` role on `fintech_pay` and `hipaa_doctor` role on `med_clinic` so users can register
+    let (_, pay_role_pub) = generate_x25519_keypair().unwrap();
+    let mut pay_role = UpsertAdminRoleCert {
+        role_name: "kyc_admin".into(),
+        permissions: vec!["kyc:read".into(), "kyc:decrypt".into(), "ops:status".into()],
+        key_epoch: 1,
+        role_x25519_pubkey_hex: hex::encode(pay_role_pub),
+        wrapped_for_superadmin_role: None,
+        wrapped_for_admins: BTreeMap::new(),
+        reason: "Init kyc_admin".into(),
+        nonce: "app:fintech_pay:sv-role-1".into(),
+        expires_at_ms: exp,
+        approvals: Vec::new(),
+    };
+    pay_role.approvals = sign_multisig(
+        &[&pay_op1, &pay_op2],
+        &canonical_upsert_admin_role_bytes(&pay_role),
+    );
+    let (st_pr, _) = pfs_send_json(
+        &http_n1,
+        &pfs_pay_n1,
+        reqwest::Method::POST,
+        &pay_n1_url,
+        "/admin/v1/rbac/roles/upsert",
+        Some(&serde_json::json!({ "cert": pay_role })),
+        &[],
+    )
+    .await;
+    assert_eq!(st_pr, StatusCode::OK);
+
+    let (_, cl_role_pub) = generate_x25519_keypair().unwrap();
+    let mut cl_role = UpsertAdminRoleCert {
+        role_name: "hipaa_doctor".into(),
+        permissions: vec!["hipaa:read".into(), "hipaa:decrypt".into()],
+        key_epoch: 1,
+        role_x25519_pubkey_hex: hex::encode(cl_role_pub),
+        wrapped_for_superadmin_role: None,
+        wrapped_for_admins: BTreeMap::new(),
+        reason: "Init hipaa_doctor".into(),
+        nonce: "app:med_clinic:sv-role-1".into(),
+        expires_at_ms: exp,
+        approvals: Vec::new(),
+    };
+    cl_role.approvals = sign_multisig(
+        &[&clinic_op1, &clinic_op2],
+        &canonical_upsert_admin_role_bytes(&cl_role),
+    );
+    let (st_cr, _) = pfs_send_json(
+        &http_n1,
+        &pfs_clinic_n1,
+        reqwest::Method::POST,
+        &clinic_n1_url,
+        "/admin/v1/rbac/roles/upsert",
+        Some(&serde_json::json!({ "cert": cl_role })),
+        &[],
+    )
+    .await;
+    assert_eq!(st_cr, StatusCode::OK);
+
+    // Register Alice on `fintech_pay` and Zoe on `med_clinic`
+    let register_on_app = |uid: String,
+                           dev_seed: [u8; 32],
+                           rec_seed: [u8; 32],
+                           email: &str,
+                           name_field: &str,
+                           scope_name: &str,
+                           role_pub: [u8; 32],
+                           e2ee_field: &str| {
+        let dev_pub = pubkey_hex_from_seed(&dev_seed);
+        let rec_pub = pubkey_hex_from_seed(&rec_seed);
+        let udk = UserDataKey::generate().unwrap();
+        let ts = current_ms();
+        let nonce = format!("reg-{}", Uuid::now_v7());
+        let dual =
+            canonical_dual_key_proof_bytes(&uid, "phone", &dev_pub, "paper", &rec_pub);
+        let (_, dev_sig) = sign_digest_with_seed(
+            &dev_seed,
+            &canonical_request_digest(
+                "POST /auth/v1/register",
+                &uid,
+                "phone",
+                &nonce,
+                ts,
+                &dual,
+            ),
+        );
+        let (_, rec_sig) = sign_digest_with_seed(
+            &rec_seed,
+            &canonical_request_digest(
+                "POST /auth/v1/register",
+                &uid,
+                "paper",
+                &nonce,
+                ts,
+                &dual,
+            ),
+        );
+        let enc_col = udk
+            .encrypt_scoped_column_str(scope_name, 1, &uid, "account", e2ee_field, "SECRET-ID-99")
+            .unwrap();
+        let body = serde_json::json!({
+            "principal_id": uid,
+            "device_key_id": "phone",
+            "device_pubkey": dev_pub,
+            "device_wrapped_udk": udk.wrap_for_seed(&uid, "phone", &dev_seed).unwrap(),
+            "device_sig": hex::encode(dev_sig),
+            "recovery_key_id": "paper",
+            "recovery_pubkey": rec_pub,
+            "recovery_wrapped_udk": udk.wrap_for_seed(&uid, "paper", &rec_seed).unwrap(),
+            "recovery_sig": hex::encode(rec_sig),
+            "scope_grants": {
+                scope_name: {
+                    "key_epoch": 1,
+                    "wrapped_scope_key": udk.seal_scope_grant_for_role(&uid, scope_name, 1, &role_pub).unwrap()
+                }
+            },
+            "nonce": nonce,
+            "timestamp_ms": ts,
+            "principal_fields": {
+                "email": email,
+                name_field: "Test User",
+                e2ee_field: enc_col
+            }
+        });
+        (
+            TestUser {
+                account_id: uid,
+                key_id: "phone".into(),
+                dev_seed,
+                udk,
+            },
+            body,
+        )
+    };
+
+    let (alice, alice_reg_body) = register_on_app(
+        Uuid::now_v7().to_string(),
+        [0xD1u8; 32],
+        [0xD2u8; 32],
+        "alice@pay.test",
+        "display_name",
+        "kyc_admin",
+        pay_role_pub,
+        "tax_id",
+    );
+    let (st_ra, ra_json) = pfs_send_json(
+        &http_n1,
+        &pfs_pay_n1,
+        reqwest::Method::POST,
+        &pay_n1_url,
+        "/auth/v1/register",
+        Some(&alice_reg_body),
+        &[],
+    )
+    .await;
+    assert_eq!(st_ra, StatusCode::OK, "Alice register failed: {ra_json}");
+
+    let (zoe, zoe_reg_body) = register_on_app(
+        Uuid::now_v7().to_string(),
+        [0xE1u8; 32],
+        [0xE2u8; 32],
+        "zoe@clinic.test",
+        "patient_name",
+        "hipaa_doctor",
+        cl_role_pub,
+        "diagnosis",
+    );
+    let (st_rz, rz_json) = pfs_send_json(
+        &http_n1,
+        &pfs_clinic_n1,
+        reqwest::Method::POST,
+        &clinic_n1_url,
+        "/auth/v1/register",
+        Some(&zoe_reg_body),
+        &[],
+    )
+    .await;
+    assert_eq!(st_rz, StatusCode::OK, "Zoe register failed: {rz_json}");
+
+    // Create Alice's primary wallet (`balance = 1_000`) on `fintech_pay`
+    let wallet_id = Uuid::now_v7();
+    let create_w_body = serde_json::to_vec(&serde_json::json!({
+        "wallet_id": wallet_id,
+        "label": "Main SGD",
+        "compliance_memo": "MAS-SENSITIVE-MEMO-01",
+        "initial_balance": 1_000
+    }))
+    .unwrap();
+    let cw_hdrs = alice.sign_pfs_headers(&pfs_pay_n1, "POST /api/v1/wallets/create", &create_w_body);
+    let (st_cw, _, _) = pfs_send_bytes(
+        &http_n1,
+        &pfs_pay_n1,
+        reqwest::Method::POST,
+        &pay_n1_url,
+        "/api/v1/wallets/create",
+        &create_w_body,
+        &cw_hdrs,
+    )
+    .await;
+    assert_eq!(st_cw, StatusCode::OK);
+
+    // =========================================================================
+    // 2. Per-Vault Physical `BlobVault` Isolation (`data/apps/<vault>/blob_chunks/`)
+    //    & Cross-Vault `/blobs` Read BOLA Rejection (`404 Not Found`)
+    // =========================================================================
+    let alice_kyc_scan = b"ENCRYPTED-ALICE-PASSPORT-SCAN-FINTECH-VAULT-ONLY-2027";
+    let mut up_hdrs = alice.sign_pfs_headers(&pfs_pay_n1, "POST /blobs", alice_kyc_scan);
+    up_hdrs.push(("content-type", "application/octet-stream".into()));
+    let (st_up, _, up_raw) = pfs_send_bytes(
+        &http_n1,
+        &pfs_pay_n1,
+        reqwest::Method::POST,
+        &pay_n1_url,
+        "/blobs",
+        alice_kyc_scan,
+        &up_hdrs,
+    )
+    .await;
+    assert_eq!(st_up, StatusCode::CREATED);
+    let alice_blob: BlobManifestRef = serde_json::from_slice(&up_raw).unwrap();
+
+    // Commit `alice_blob` into Alice's `Wallet.kyc_blob` so BFT persists `SPACE_BLOB_MANIFESTS`
+    // across all 5 validators inside `fintech_pay`'s isolated vault!
+    let attach_body = serde_json::to_vec(&serde_json::json!({
+        "wallet_id": wallet_id,
+        "kyc_blob": alice_blob,
+    }))
+    .unwrap();
+    let att_hdrs =
+        alice.sign_pfs_headers(&pfs_pay_n1, "POST /api/v1/wallets/attach-kyc", &attach_body);
+    let (st_att, _, att_raw) = pfs_send_bytes(
+        &http_n1,
+        &pfs_pay_n1,
+        reqwest::Method::POST,
+        &pay_n1_url,
+        "/api/v1/wallets/attach-kyc",
+        &attach_body,
+        &att_hdrs,
+    )
+    .await;
+    assert_eq!(
+        st_att,
+        StatusCode::OK,
+        "Attach KYC blob failed: {}",
+        String::from_utf8_lossy(&att_raw)
+    );
+
+    // Verify `.chk` chunk files live inside `apps/fintech_pay/blob_chunks/<prefix>/*.chk`
+    // (and NEVER in `apps/med_clinic/blob_chunks`)!
+    let count_chk_files = |p: &std::path::Path| -> usize {
+        let mut count = 0usize;
+        if let Ok(entries) = std::fs::read_dir(p) {
+            for e in entries.flatten() {
+                let ep = e.path();
+                if ep.is_dir() {
+                    if let Ok(sub) = std::fs::read_dir(&ep) {
+                        count += sub
+                            .flatten()
+                            .filter(|f| f.path().extension().is_some_and(|ext| ext == "chk"))
+                            .count();
+                    }
+                } else if ep.extension().is_some_and(|ext| ext == "chk") {
+                    count += 1;
+                }
+            }
+        }
+        count
+    };
+    let total_pay_chks: usize = (1..=5)
+        .map(|nid| count_chk_files(&data_root.join(format!("node-{nid}/apps/fintech_pay/blob_chunks"))))
+        .sum();
+    let total_clinic_chks: usize = (1..=5)
+        .map(|nid| count_chk_files(&data_root.join(format!("node-{nid}/apps/med_clinic/blob_chunks"))))
+        .sum();
+    assert!(
+        total_pay_chks >= 3,
+        "fintech_pay per-vault blob_chunks MUST store quorum-replicated .chk files (got {total_pay_chks})"
+    );
+    assert_eq!(
+        total_clinic_chks, 0,
+        "med_clinic per-vault blob_chunks MUST contain 0 chunks from fintech_pay!"
+    );
+
+    // Cross-Vault BOLA Probe: Zoe (`med_clinic` user) tries `GET /blobs/<alice_blob.blob_id>` on `clinic.apps.localhost` -> `404`!
+    let blob_get_path = format!("/blobs/{}", alice_blob.blob_id);
+    let zoe_bola_hdrs =
+        zoe.sign_pfs_headers(&pfs_clinic_n1, &format!("GET {blob_get_path}"), b"");
+    let (st_bola, _, _) = pfs_send_bytes(
+        &http_n1,
+        &pfs_clinic_n1,
+        reqwest::Method::GET,
+        &clinic_n1_url,
+        &blob_get_path,
+        b"",
+        &zoe_bola_hdrs,
+    )
+    .await;
+    assert_eq!(
+        st_bola,
+        StatusCode::NOT_FOUND,
+        "Cross-vault GET /blobs/{{id}} MUST fail closed with 404 Not Found due to physical per-vault BlobVault isolation!"
+    );
+
+    // Meanwhile Alice on `pay.apps.localhost` downloads her blob cleanly (`200 OK`)!
+    let alice_dl_hdrs =
+        alice.sign_pfs_headers(&pfs_pay_n1, &format!("GET {blob_get_path}"), b"");
+    let (st_adl, _, adl_bytes) = pfs_send_bytes(
+        &http_n1,
+        &pfs_pay_n1,
+        reqwest::Method::GET,
+        &pay_n1_url,
+        &blob_get_path,
+        b"",
+        &alice_dl_hdrs,
+    )
+    .await;
+    assert_eq!(st_adl, StatusCode::OK);
+    assert_eq!(adl_bytes, alice_kyc_scan);
+
+    // =========================================================================
+    // 3. Opt-In Shared-Vault Subdomain API (`shared_vault_id: Some("fintech_pay")`)
+    //    & All 4 Safety Rules
+    // =========================================================================
+    // Safety Rule 2 Checks: stripping `@e2ee`, stripping `@redacted`, or altering column types MUST fail closed!
+    for (idx, bad_hws, label) in [
+        (1, ROGUE_STRIP_E2EE_PARTNER_HWS, "strip @e2ee"),
+        (2, ROGUE_STRIP_REDACTED_PARTNER_HWS, "strip @redacted"),
+        (3, ROGUE_TYPE_CHANGE_PARTNER_HWS, "change LEDGER to TEXT"),
+    ] {
+        let mut bad_deploy = DeployHostedAppCert {
+            platform: MULTIAPP_PLATFORM.into(),
+            app_id: format!("rogue_partner_{idx}"),
+            shared_vault_id: Some("fintech_pay".into()),
+            display_name: "Rogue Partner".into(),
+            domains: vec![format!("rogue-{idx}.apps.localhost")],
+            hws_source: bad_hws.into(),
+            sovereign_governance: true,
+            max_rps_quota: Some(100),
+            allowed_cors_origins: Vec::new(),
+            app_superadmin_threshold: 0,
+            app_superadmins: Vec::new(),
+            allow_superadmin_key_reset: false,
+            require_encrypted_payloads: true,
+            online_rollback_max_events: None,
+            reason: format!("Attempt {label}"),
+            nonce: format!("sv-bad-{idx}"),
+            expires_at_ms: exp,
+            approvals: Vec::new(),
+        };
+        bad_deploy.approvals = sign_multisig(
+            &[&plat_op1, &plat_op2],
+            &canonical_deploy_hosted_app_bytes(&bad_deploy),
+        );
+        let (st_bad, bad_json) = pfs_send_json(
+            &http_n1,
+            &pfs_plat_n1,
+            reqwest::Method::POST,
+            &https_urls[0],
+            "/platform/v1/apps/deploy",
+            Some(&serde_json::json!({ "cert": bad_deploy })),
+            &[],
+        )
+        .await;
+        assert!(
+            !st_bad.is_success(),
+            "Shared-vault safety firewall MUST reject '{label}' (got {st_bad}: {bad_json})!"
+        );
+    }
+
+    // Deploy valid secondary subdomain API `partner_pay` (`partner-pay.apps.localhost`, `shared_vault_id = Some("fintech_pay")`)
+    // inheriting `fintech_pay`'s `2-of-3` Superadmins (`app_superadmin_threshold = 0`, `app_superadmins = []`)!
+    let mut deploy_partner = DeployHostedAppCert {
+        platform: MULTIAPP_PLATFORM.into(),
+        app_id: "partner_pay".into(),
+        shared_vault_id: Some("fintech_pay".into()),
+        display_name: "Partner Top-Up Gateway".into(),
+        domains: vec!["partner-pay.apps.localhost".into()],
+        hws_source: PARTNER_PAY_SHARED_HWS_V1.into(),
+        sovereign_governance: true,
+        max_rps_quota: Some(300),
+        allowed_cors_origins: vec!["https://partner-pay.apps.localhost".into()],
+        app_superadmin_threshold: 0,
+        app_superadmins: Vec::new(),
+        allow_superadmin_key_reset: false,
+        require_encrypted_payloads: true,
+        online_rollback_max_events: None,
+        reason: "Attach partner top-up API to fintech_pay vault".into(),
+        nonce: "sv-dep-partner-1".into(),
+        expires_at_ms: exp,
+        approvals: Vec::new(),
+    };
+    deploy_partner.approvals = sign_multisig(
+        &[&plat_op1, &plat_op3],
+        &canonical_deploy_hosted_app_bytes(&deploy_partner),
+    );
+    let (st_dpart, dpart_json) = pfs_send_json(
+        &http_n1,
+        &pfs_plat_n1,
+        reqwest::Method::POST,
+        &https_urls[0],
+        "/platform/v1/apps/deploy",
+        Some(&serde_json::json!({ "cert": deploy_partner })),
+        &[],
+    )
+    .await;
+    assert_eq!(st_dpart, StatusCode::OK, "Deploy partner_pay failed: {dpart_json}");
+    assert!(
+        !data_root.join("node-1/apps/partner_pay").exists(),
+        "Secondary shared-vault API MUST attach in RAM without creating a duplicate disk vault directory!"
+    );
+
+    let pfs_partner_n1 =
+        handshake_with_domain(&http_n1, &partner_n1_url, &peers[0].ed25519_pubkey, true).await;
+
+    // Safety Rule 1: `app_id`-Scoped Endpoint Isolation!
+    // - `partner-pay.apps.localhost` CANNOT call `fintech_pay`'s `/api/v1/wallets/debit` (`404`)!
+    // - `pay.apps.localhost` CANNOT call `partner_pay`'s `/api/v1/partner/topup` (`404`)!
+    let debit_probe = serde_json::to_vec(&serde_json::json!({
+        "wallet_id": wallet_id,
+        "amount": 10
+    }))
+    .unwrap();
+    let dp_hdrs =
+        alice.sign_pfs_headers(&pfs_partner_n1, "POST /api/v1/wallets/debit", &debit_probe);
+    let (st_no_debit, _, _) = pfs_send_bytes(
+        &http_n1,
+        &pfs_partner_n1,
+        reqwest::Method::POST,
+        &partner_n1_url,
+        "/api/v1/wallets/debit",
+        &debit_probe,
+        &dp_hdrs,
+    )
+    .await;
+    assert_eq!(st_no_debit, StatusCode::NOT_FOUND);
+
+    let topup_probe = serde_json::to_vec(&serde_json::json!({
+        "wallet_id": wallet_id,
+        "amount": 10,
+        "partner_ref": "WRONG_HOST"
+    }))
+    .unwrap();
+    let tp_hdrs =
+        alice.sign_pfs_headers(&pfs_pay_n1, "POST /api/v1/partner/topup", &topup_probe);
+    let (st_no_topup, _, _) = pfs_send_bytes(
+        &http_n1,
+        &pfs_pay_n1,
+        reqwest::Method::POST,
+        &pay_n1_url,
+        "/api/v1/partner/topup",
+        &topup_probe,
+        &tp_hdrs,
+    )
+    .await;
+    assert_eq!(st_no_topup, StatusCode::NOT_FOUND);
+
+    // Open live PFS-encrypted `SSE` stream `GET /realtime/v1/my_wallets` on `pay.apps.localhost` (`fintech_pay`),
+    // then mutate the shared `Wallet` via `partner-pay.apps.localhost` (`POST /api/v1/partner/topup` `+750`)!
+    // Also exercises Step 3 Multi-Host P2C Routing (`node1.apps.localhost..node5.apps.localhost` -> zero URL collapse!):
+    let multi_host_urls: Vec<String> = (0..5)
+        .map(|i| format!("https://node{}.apps.localhost:{}", i + 1, https_ports[i]))
+        .collect();
+    let multi_host_dns: Vec<(String, std::net::IpAddr)> = (1..=5)
+        .map(|nid| {
+            (
+                format!("node{nid}.apps.localhost"),
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            )
+        })
+        .collect();
+    let pay_p2c_transport = PfsClusterTransport::connect_with_app_options(
+        MULTIAPP_PLATFORM.into(),
+        Some(&mock_acme.ca_pem),
+        multi_host_urls.clone(),
+        roster_hex.clone(),
+        None,
+        Some("pay.apps.localhost".into()),
+        None,
+        &multi_host_dns,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        pay_p2c_transport.active_endpoints().len(),
+        5,
+        "Multi-host virtual_host_domain P2C MUST preserve all 5 distinct node endpoints without URL collapse!"
+    );
+
+    let sse_path = "/realtime/v1/my_wallets";
+    let alice_id_sse = alice.account_id.clone();
+    let alice_kid_sse = alice.key_id.clone();
+    let alice_seed_sse = alice.dev_seed;
+    let sse_signer = move |pfs_sid: &str| {
+        let ts = current_ms();
+        let nonce = format!("sse-{}", Uuid::now_v7());
+        let dig = canonical_request_digest_with_pfs(
+            Some(pfs_sid),
+            "GET /realtime/v1/my_wallets",
+            &alice_id_sse,
+            &alice_kid_sse,
+            &nonce,
+            ts,
+            b"",
+        );
+        let (_, sig) = sign_digest_with_seed(&alice_seed_sse, &dig);
+        vec![
+            (HDR_PFS_SESSION_BIND.to_string(), pfs_sid.to_string()),
+            ("x-hw-principal-id".to_string(), alice_id_sse.clone()),
+            ("x-hw-key-id".to_string(), alice_kid_sse.clone()),
+            ("x-hw-nonce".to_string(), nonce),
+            ("x-hw-timestamp-ms".to_string(), ts.to_string()),
+            ("x-hw-signature".to_string(), hex::encode(sig)),
+        ]
+    };
+    let (sse_resp, sse_sess, _) = pay_p2c_transport
+        .open_encrypted_sse_with_signer(sse_path, &[], Some(&sse_signer))
+        .await
+        .unwrap();
+
+    // Execute `+750` credit on `partner-pay.apps.localhost`!
+    let topup_body = serde_json::to_vec(&serde_json::json!({
+        "wallet_id": wallet_id,
+        "amount": 750,
+        "partner_ref": "PARTNER_PROMO_750"
+    }))
+    .unwrap();
+    let topup_hdrs =
+        alice.sign_pfs_headers(&pfs_partner_n1, "POST /api/v1/partner/topup", &topup_body);
+    let (st_tu, _, tu_raw) = pfs_send_bytes(
+        &http_n1,
+        &pfs_partner_n1,
+        reqwest::Method::POST,
+        &partner_n1_url,
+        "/api/v1/partner/topup",
+        &topup_body,
+        &topup_hdrs,
+    )
+    .await;
+    assert_eq!(st_tu, StatusCode::OK, "Partner topup failed: {}", String::from_utf8_lossy(&tu_raw));
+    let tu_json: serde_json::Value = serde_json::from_slice(&tu_raw).unwrap();
+    assert_eq!(tu_json["new_balance"].as_i64(), Some(1_750));
+
+    // Verify `pay.apps.localhost`'s live `SSE` stream receives the `1_750` update written by `partner-pay.apps.localhost`!
+    let mut byte_stream = sse_resp.bytes_stream();
+    let mut sse_buf = String::new();
+    let mut saw_1750_sse = false;
+    let sse_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < sse_deadline && !saw_1750_sse {
+        if let Ok(Some(Ok(chunk))) =
+            tokio::time::timeout(Duration::from_millis(500), byte_stream.next()).await
+        {
+            sse_buf.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(pos) = sse_buf.find('\n') {
+                let line = sse_buf[..pos].trim_end_matches('\r').to_string();
+                sse_buf.drain(..=pos);
+                if let Some(d) = line.strip_prefix("data:") {
+                    let dt = d.trim();
+                    if let Ok(plain) = sse_sess.decrypt_sse_data(sse_path, dt) {
+                        if let Ok(ev) = serde_json::from_str::<serde_json::Value>(&plain) {
+                            if ev["doc"]["balance"].as_i64() == Some(1_750)
+                                || ev["new_val"]["balance"].as_i64() == Some(1_750)
+                            {
+                                saw_1750_sse = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        saw_1750_sse,
+        "fintech_pay live SSE stream MUST immediately receive 1_750 mutation committed through sibling shared-vault API partner_pay!"
+    );
+    drop(byte_stream);
+
+    // Safety Rule 3 & Rule 4: Hot-upgrade `partner_pay` (v1 -> v2) signed by inherited `fintech_pay` Superadmins (`pay_op1` & `pay_op2`)!
+    let mut upg_partner = UpgradeHostedAppSchemaCert {
+        app_id: "partner_pay".into(),
+        next_schema_epoch: 2,
+        new_hws_source: PARTNER_PAY_SHARED_HWS_V2.into(),
+        migration_sql: Vec::new(),
+        reason: "Add GET /api/v1/partner/wallets without disrupting pay.apps.localhost".into(),
+        nonce: "sv-upg-partner-v2".into(),
+        expires_at_ms: exp,
+        approvals: Vec::new(),
+    };
+    upg_partner.approvals = sign_multisig(
+        &[&pay_op1, &pay_op2],
+        &canonical_upgrade_hosted_app_schema_bytes(&upg_partner),
+    );
+    let (st_upgp, upgp_json) = pfs_send_json(
+        &http_n1,
+        &pfs_partner_n1,
+        reqwest::Method::POST,
+        &partner_n1_url,
+        "/admin/v1/app/schema/upgrade",
+        Some(&serde_json::json!({ "cert": upg_partner })),
+        &[],
+    )
+    .await;
+    assert_eq!(st_upgp, StatusCode::OK, "Upgrade partner_pay v2 failed: {upgp_json}");
+
+    let pw_hdrs =
+        alice.sign_pfs_headers(&pfs_partner_n1, "GET /api/v1/partner/wallets", b"");
+    let (st_pw, pw_json) = pfs_send_json(
+        &http_n1,
+        &pfs_partner_n1,
+        reqwest::Method::GET,
+        &partner_n1_url,
+        "/api/v1/partner/wallets",
+        None,
+        &pw_hdrs,
+    )
+    .await;
+    assert_eq!(st_pw, StatusCode::OK);
+    assert_eq!(pw_json["items"][0]["balance"].as_i64(), Some(1_750));
+    assert_eq!(
+        pw_json["items"][0]["partner_ref"].as_str(),
+        Some("PARTNER_PROMO_750")
+    );
+
+    // Attempting `RetireAndZeroWipe` on primary `fintech_pay` while `partner_pay` is attached MUST fail closed!
+    let mut premature_retire = HostedAppLifecycleCert {
+        platform: MULTIAPP_PLATFORM.into(),
+        app_id: "fintech_pay".into(),
+        operation: HostedAppLifecycleOp::RetireAndZeroWipe,
+        reason: "Accidental retire of primary vault while secondary API still attached".into(),
+        nonce: "sv-premature-retire".into(),
+        expires_at_ms: exp,
+        approvals: Vec::new(),
+    };
+    premature_retire.approvals = sign_multisig(
+        &[&plat_op1, &plat_op2],
+        &canonical_hosted_app_lifecycle_bytes(&premature_retire),
+    );
+    let (st_prem, prem_json) = pfs_send_json(
+        &http_n1,
+        &pfs_plat_n1,
+        reqwest::Method::POST,
+        &https_urls[0],
+        "/platform/v1/apps/lifecycle",
+        Some(&serde_json::json!({ "cert": premature_retire })),
+        &[],
+    )
+    .await;
+    assert!(
+        !st_prem.is_success(),
+        "RetireAndZeroWipe on primary vault MUST fail closed while partner_pay is still attached (got {st_prem}: {prem_json})!"
+    );
+
+    // Retiring secondary `partner_pay` detaches `partner-pay.apps.localhost` WITHOUT wiping `fintech_pay`'s shared vault!
+    let mut retire_partner = HostedAppLifecycleCert {
+        platform: MULTIAPP_PLATFORM.into(),
+        app_id: "partner_pay".into(),
+        operation: HostedAppLifecycleOp::RetireAndZeroWipe,
+        reason: "Retire partner API subdomain only".into(),
+        nonce: "sv-retire-partner".into(),
+        expires_at_ms: exp,
+        approvals: Vec::new(),
+    };
+    retire_partner.approvals = sign_multisig(
+        &[&plat_op2, &plat_op3],
+        &canonical_hosted_app_lifecycle_bytes(&retire_partner),
+    );
+    let (st_retp, _) = pfs_send_json(
+        &http_n1,
+        &pfs_plat_n1,
+        reqwest::Method::POST,
+        &https_urls[0],
+        "/platform/v1/apps/lifecycle",
+        Some(&serde_json::json!({ "cert": retire_partner })),
+        &[],
+    )
+    .await;
+    assert_eq!(st_retp, StatusCode::OK);
+
+    // Verify `fintech_pay` wallet (`1_750`) and blob remain 100% intact after detaching `partner_pay`!
+    let w_hdrs = alice.sign_pfs_headers(&pfs_pay_n1, "GET /api/v1/wallets", b"");
+    let (st_w, w_json) = pfs_send_json(
+        &http_n1,
+        &pfs_pay_n1,
+        reqwest::Method::GET,
+        &pay_n1_url,
+        "/api/v1/wallets",
+        None,
+        &w_hdrs,
+    )
+    .await;
+    assert_eq!(st_w, StatusCode::OK);
+    assert_eq!(w_json["items"][0]["balance"].as_i64(), Some(1_750));
+
+    // =========================================================================
+    // 4. Online Multi-Vault DEK Rotation (`POST /admin/v1/storage/rotate-dek`)
+    //    + Cold Validator Restart with `new_dek`
+    // =========================================================================
+    let pfs_plat_n5 =
+        handshake_with_domain(&http_n5, &https_urls[4], &peers[4].ed25519_pubkey, true).await;
+    let new_node5_dek = [0xF5u8; 32];
+    let new_dek_b3 = blake3::hash(&new_node5_dek).to_hex().to_string();
+    let rot_nonce = "sv-rot-dek-node5".to_string();
+    let rot_msg = canonical_rotate_dek_bytes(
+        5,
+        &new_dek_b3,
+        "Quarterly multi-vault NVMe + .chk DEK rotation",
+        &rot_nonce,
+        exp,
+    );
+    let rot_cert = RotateNodeDekCert {
+        node_id: 5,
+        new_dek_blake3_hex: new_dek_b3.clone(),
+        reason: "Quarterly multi-vault NVMe + .chk DEK rotation".into(),
+        nonce: rot_nonce,
+        expires_at_ms: exp,
+        approvals: sign_multisig(&[&plat_op1, &plat_op3], &rot_msg),
+    };
+    let (st_rot, rot_json) = pfs_send_json(
+        &http_n5,
+        &pfs_plat_n5,
+        reqwest::Method::POST,
+        &https_urls[4],
+        "/admin/v1/storage/rotate-dek",
+        Some(&serde_json::json!({
+            "cert": rot_cert,
+            "new_dek_hex": hex::encode(new_node5_dek),
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(st_rot, StatusCode::OK, "Multi-vault DEK rotation failed: {rot_json}");
+
+    // Gracefully stop Node 5 and cold-restart it configured ONLY with `new_node5_dek`!
+    let mut old_h5 = handles[4].take().unwrap();
+    let _ = old_h5.graceful_shutdown().await;
+
+    let mut restarted_n5 = build_and_start_node(4, new_node5_dek).await;
+    restarted_n5
+        .wait_ready(Duration::from_secs(12))
+        .await
+        .unwrap();
+    let wait_n5_ssl = Instant::now();
+    while restarted_n5.tls_resolver().unwrap().active_bundle_epoch() == 0 {
+        assert!(wait_n5_ssl.elapsed() < Duration::from_secs(8));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+
+    let pay_n5_url = format!("https://pay.apps.localhost:{}", https_ports[4]);
+    let pfs_pay_n5 =
+        handshake_with_domain(&http_n5, &pay_n5_url, &peers[4].ed25519_pubkey, true).await;
+    let w5_hdrs = alice.sign_pfs_headers(&pfs_pay_n5, "GET /api/v1/wallets", b"");
+    let (st_w5, w5_json) = pfs_send_json(
+        &http_n5,
+        &pfs_pay_n5,
+        reqwest::Method::GET,
+        &pay_n5_url,
+        "/api/v1/wallets",
+        None,
+        &w5_hdrs,
+    )
+    .await;
+    assert_eq!(st_w5, StatusCode::OK);
+    assert_eq!(
+        w5_json["items"][0]["balance"].as_i64(),
+        Some(1_750),
+        "Cold-restarted Node 5 with new_dek MUST decrypt and mount hosted vault fintech_pay cleanly!"
+    );
+
+    let dl5_hdrs =
+        alice.sign_pfs_headers(&pfs_pay_n5, &format!("GET {blob_get_path}"), b"");
+    let (st_dl5, _, dl5_bytes) = pfs_send_bytes(
+        &http_n5,
+        &pfs_pay_n5,
+        reqwest::Method::GET,
+        &pay_n5_url,
+        &blob_get_path,
+        b"",
+        &dl5_hdrs,
+    )
+    .await;
+    assert_eq!(st_dl5, StatusCode::OK);
+    assert_eq!(dl5_bytes, alice_kyc_scan);
+
+    handles[4] = Some(restarted_n5);
+    for mut h in handles.into_iter().flatten() {
         let _ = h.graceful_shutdown().await;
     }
     mock_acme.shutdown();

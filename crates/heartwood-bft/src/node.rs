@@ -1022,6 +1022,9 @@ impl MysticetiNode {
             .rotate_disk_encryption_key(new_dek)
             .map_err(heartwood_storage::HeartwoodDbError::from)?;
         self.db.rotate_blob_chunk_store_dek(&new_dek)?;
+        if let Some(bridge) = self.db.hosted_app_bridge() {
+            bridge.rotate_hosted_vault_deks(new_dek)?;
+        }
         let (meta, retained) = {
             let g = self.core.lock();
             let meta = DagPersistentMeta {

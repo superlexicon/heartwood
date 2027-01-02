@@ -11,7 +11,7 @@ use std::sync::atomic::{Ordering, compiler_fence};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
-use heartwood_bft::GovernanceAuthority;
+use crate::gov_types::GovernanceAuthority;
 use heartwood_schema::{UserDataKey, derive_admin_x25519_keypair_from_seed};
 use heartwood_wal::{LockedSecret32, harden_process_memory};
 use parking_lot::Mutex;

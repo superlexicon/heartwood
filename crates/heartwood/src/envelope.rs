@@ -63,6 +63,10 @@ const BFT_NODE_SIGN_DOMAIN: &[u8] = b"HEARTWOOD-MYSTICETI-BFT-V3:";
 const DEFAULT_PFS_SESSION_TTL_MS: u64 = 15 * 60 * 1_000;
 pub const PFS_TICKET_EPOCH_DURATION_MS: u64 = 15 * 60 * 1_000;
 const PFS_TICKET_SLOT_PREFIX: &str = "hw_pfs_slot_v2:";
+const MAX_OPENED_TICKET_CACHE: usize = 65_536;
+/// Hard ceiling on simultaneous in-flight TLS 1.3 / mTLS handshakes per listener, shedding raw L4
+/// connection floods in $O(1)$ before allocating `rustls::ServerConnection` state.
+pub const MAX_CONCURRENT_TLS_HANDSHAKES: usize = 2_048;
 
 #[derive(Debug, Clone)]
 pub struct LoadedTlsSlot {
@@ -612,6 +616,7 @@ impl RustlsAxumListener {
         let local_addr = tcp.local_addr()?;
         let acceptor = TlsAcceptor::from(tls_cfg);
         let (tx, rx) = mpsc::channel(512);
+        let hs_semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TLS_HANDSHAKES));
 
         let accept_task = tokio::spawn(async move {
             loop {
@@ -619,11 +624,17 @@ impl RustlsAxumListener {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                     continue;
                 };
+                let Ok(hs_permit) = Arc::clone(&hs_semaphore).try_acquire_owned() else {
+                    // L4 connection flood shedding: drop raw socket immediately in O(1) without spawning.
+                    drop(stream);
+                    continue;
+                };
                 let acceptor = acceptor.clone();
                 let tx = tx.clone();
                 let resolver = resolver.clone();
                 let active_conns = active_conns.clone();
                 tokio::spawn(async move {
+                    let _permit = hs_permit;
                     let _ = stream.set_nodelay(true);
                     if let Ok(Ok(tls_stream)) =
                         tokio::time::timeout(Duration::from_secs(3), acceptor.accept(stream)).await
@@ -713,7 +724,7 @@ pub struct HandshakeResponse {
     pub node_signature_hex: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct SessionTicketPayload {
     session_id: String,
     c2s_key: [u8; 32],
@@ -825,6 +836,12 @@ impl RotatingRamTicketKeyring {
         g.iter()
             .find(|e| e.epoch_id == epoch_id && now_ms <= e.expires_at_ms)
             .map(|e| e.x25519_secret.clone())
+    }
+
+    fn has_valid_epoch(&self, epoch_id: u64, now_ms: u64) -> bool {
+        let g = self.epochs.read();
+        g.iter()
+            .any(|e| e.epoch_id == epoch_id && now_ms <= e.expires_at_ms)
     }
 }
 
@@ -972,6 +989,7 @@ pub struct PfsEnvelopeState {
     pub node_x509_blake3: Arc<RwLock<[u8; 32]>>,
     pub bft: Arc<MysticetiNode>,
     keyring: Arc<RotatingRamTicketKeyring>,
+    opened_tickets: Arc<DashMap<[u8; 32], (u64, Arc<SessionTicketPayload>)>>,
     peer_ticket_pubkeys: Arc<DashMap<u64, CachedPeerTicketPubkey>>,
     peer_http: reqwest::Client,
     replay_windows: Arc<DashMap<String, Mutex<SlidingReplayWindow64>>>,
@@ -1007,6 +1025,7 @@ impl PfsEnvelopeState {
             node_x509_blake3,
             bft,
             keyring: Arc::new(RotatingRamTicketKeyring::new(current_ms())),
+            opened_tickets: Arc::new(DashMap::new()),
             peer_ticket_pubkeys: Arc::new(DashMap::new()),
             peer_http,
             replay_windows: Arc::new(DashMap::new()),
@@ -1051,9 +1070,13 @@ impl PfsEnvelopeState {
     }
 
     /// Forces an immediate RAM-only `X25519` ticket epoch rotation (retaining `[current, prev]`
-    /// and volatile-wiping any older epoch private key in RAM).
+    /// and volatile-wiping any older epoch private key and cached session tickets in RAM).
     pub fn force_rotate_ticket_epoch(&self) -> (u64, [u8; 32]) {
-        let (eid, _, pk) = self.keyring.force_rotate(current_ms());
+        let now = current_ms();
+        let (eid, _, pk) = self.keyring.force_rotate(now);
+        self.opened_tickets.retain(|_, (ep, t)| {
+            self.keyring.has_valid_epoch(*ep, now) && now <= t.expires_at_ms
+        });
         (eid, pk)
     }
 
@@ -1225,8 +1248,25 @@ impl PfsEnvelopeState {
         Ok(hex::encode(env_json))
     }
 
-    fn open_ticket(&self, ticket_hex: &str, now_ms: u64) -> Result<SessionTicketPayload, (String, bool)> {
-        let raw = hex::decode(ticket_hex.trim())
+    fn open_ticket(
+        &self,
+        ticket_hex: &str,
+        now_ms: u64,
+    ) -> Result<Arc<SessionTicketPayload>, (String, bool)> {
+        let trimmed = ticket_hex.trim();
+        let cache_key = *blake3::hash(trimmed.as_bytes()).as_bytes();
+        if let Some(hit) = self.opened_tickets.get(&cache_key) {
+            let (epoch_id, ref cached_ticket) = *hit.value();
+            if self.keyring.has_valid_epoch(epoch_id, now_ms)
+                && now_ms <= cached_ticket.expires_at_ms
+            {
+                return Ok(Arc::clone(cached_ticket));
+            }
+            drop(hit);
+            self.opened_tickets.remove(&cache_key);
+        }
+
+        let raw = hex::decode(trimmed)
             .map_err(|_| ("Malformed x-hw-envelope-ticket hex".to_string(), true))?;
         let env: SealedPfsTicketV2 = serde_json::from_slice(&raw)
             .map_err(|_| ("Invalid or forged x-hw-envelope-ticket".to_string(), true))?;
@@ -1243,9 +1283,10 @@ impl PfsEnvelopeState {
                     true,
                 )
             })?;
+        let slot_epoch_id = slot.epoch_id;
         let sk = self
             .keyring
-            .secret_for_epoch(slot.epoch_id, now_ms)
+            .secret_for_epoch(slot_epoch_id, now_ms)
             .ok_or_else(|| {
                 (
                     "PFS ticket RAM epoch has rotated and been zeroized; re-handshake required"
@@ -1255,7 +1296,7 @@ impl PfsEnvelopeState {
             })?;
         let slot_aad = format!(
             "HW_PFS_TICKET_SLOT_V2:{}:{}:{}",
-            self.platform, self.node_id, slot.epoch_id
+            self.platform, self.node_id, slot_epoch_id
         );
         let cek_res = open_key32_with_static_x25519(
             PFS_TICKET_SLOT_PREFIX,
@@ -1286,14 +1327,32 @@ impl PfsEnvelopeState {
             },
         );
         volatile_wipe_32(&mut cek);
-        let plain =
+        let mut plain =
             plain_res.map_err(|_| ("Forged PFS session ticket ciphertext".to_string(), true))?;
-        let ticket: SessionTicketPayload =
-            serde_json::from_slice(&plain).map_err(|_| ("Corrupt ticket payload".to_string(), true))?;
-        if now_ms > ticket.expires_at_ms {
-            return Err(("PFS envelope session ticket has expired; re-handshake required".into(), false));
+        let ticket_res: Result<SessionTicketPayload, _> = serde_json::from_slice(&plain);
+        for b in plain.iter_mut() {
+            unsafe { std::ptr::write_volatile(b, 0) };
         }
-        Ok(ticket)
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+        let ticket = ticket_res.map_err(|_| ("Corrupt ticket payload".to_string(), true))?;
+        if now_ms > ticket.expires_at_ms {
+            return Err((
+                "PFS envelope session ticket has expired; re-handshake required".into(),
+                false,
+            ));
+        }
+        let arc_ticket = Arc::new(ticket);
+        if self.opened_tickets.len() >= MAX_OPENED_TICKET_CACHE {
+            self.opened_tickets.retain(|_, (ep, t)| {
+                self.keyring.has_valid_epoch(*ep, now_ms) && now_ms <= t.expires_at_ms
+            });
+            if self.opened_tickets.len() >= MAX_OPENED_TICKET_CACHE {
+                self.opened_tickets.clear();
+            }
+        }
+        self.opened_tickets
+            .insert(cache_key, (slot_epoch_id, Arc::clone(&arc_ticket)));
+        Ok(arc_ticket)
     }
 
     fn check_and_advance_pfs_nonce(

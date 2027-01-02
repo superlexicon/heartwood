@@ -34,6 +34,9 @@ pub const MAX_ALLOWED_BLOB_CAP_BYTES: u64 = 32 * 1024 * 1024;
 pub const DEFAULT_MAX_UPLOADS_PER_ACTOR: usize = 8;
 /// Default per-actor sliding 60-second upload byte budget (`64 MiB/min` = 4 max-sized KYC docs/min).
 pub const DEFAULT_MAX_ACTOR_UPLOAD_BYTES_PER_MIN: u64 = 64 * 1024 * 1024;
+/// Default TTL (`15 minutes`) before an uploaded staged blob (`ref_count == 0`) that was never
+/// committed into a SQL `BLOB` column or static web bundle is garbage-collected from disk.
+pub const DEFAULT_STAGED_BLOB_TTL: Duration = Duration::from_secs(15 * 60);
 const UPLOAD_SESSION_TTL: Duration = Duration::from_secs(10 * 60);
 const ACTOR_QUOTA_WINDOW: Duration = Duration::from_secs(60);
 const MAX_CONCURRENT_UPLOAD_SESSIONS: usize = 256;
@@ -128,8 +131,10 @@ pub struct BlobVault {
     max_blob_bytes: u64,
     max_uploads_per_actor: usize,
     max_actor_bytes_per_min: u64,
+    staged_blob_ttl: Duration,
     upload_auth: Option<Arc<dyn BlobUploadAuthenticator>>,
     pins: Arc<RwLock<HashMap<String, BlobPinRecord>>>,
+    staged_since: Arc<RwLock<HashMap<String, Instant>>>,
     uploads: Arc<RwLock<HashMap<String, ChunkedUploadSession>>>,
     actor_quotas: Arc<RwLock<HashMap<String, ActorUploadWindow>>>,
 }
@@ -152,11 +157,18 @@ impl BlobVault {
             max_blob_bytes: DEFAULT_MAX_BLOB_SIZE_BYTES,
             max_uploads_per_actor: DEFAULT_MAX_UPLOADS_PER_ACTOR,
             max_actor_bytes_per_min: DEFAULT_MAX_ACTOR_UPLOAD_BYTES_PER_MIN,
+            staged_blob_ttl: DEFAULT_STAGED_BLOB_TTL,
             upload_auth: None,
             pins: Arc::new(RwLock::new(HashMap::new())),
+            staged_since: Arc::new(RwLock::new(HashMap::new())),
             uploads: Arc::new(RwLock::new(HashMap::new())),
             actor_quotas: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    pub fn with_staged_blob_ttl(mut self, ttl: Duration) -> Self {
+        self.staged_blob_ttl = ttl;
+        self
     }
 
     pub fn with_max_blob_size(mut self, max_bytes: u64) -> Self {
@@ -255,6 +267,18 @@ impl BlobVault {
         self.max_blob_bytes
     }
 
+    pub fn peer_mesh(&self) -> &Arc<dyn PeerChunkMesh> {
+        &self.mesh
+    }
+
+    pub fn replication_factor(&self) -> usize {
+        self.replication_factor
+    }
+
+    pub fn require_signed_reads(&self) -> bool {
+        self.require_signed_reads
+    }
+
     pub fn max_chunks(&self) -> u32 {
         // Supports cellular-friendly 256 KiB..=2 MiB chunks up to `max_blob_bytes` (e.g. max 64 chunks for 16 MiB),
         // while strictly preventing million-chunk metadata exhaustion.
@@ -287,7 +311,11 @@ impl BlobVault {
     /// Restores persisted `BlobPinRecord`s from `SPACE_BLOB_MANIFESTS` on node startup.
     pub fn load_pins(&self, records: impl IntoIterator<Item = BlobPinRecord>) {
         let mut guard = self.pins.write();
+        let mut staged = self.staged_since.write();
         for rec in records {
+            if rec.ref_count > 0 || rec.retain_until_hlc > 0 {
+                staged.remove(&rec.manifest.blob_id);
+            }
             guard.insert(rec.manifest.blob_id.clone(), rec);
         }
     }
@@ -299,6 +327,7 @@ impl BlobVault {
     /// Increments SQL reference count and monotonically extends the WORM `retain_until_hlc` lock.
     pub fn pin_manifest(&self, manifest: BlobManifestRef, retain_until_hlc: u64) -> BlobPinRecord {
         let mut guard = self.pins.write();
+        self.staged_since.write().remove(&manifest.blob_id);
         let entry = guard
             .entry(manifest.blob_id.clone())
             .or_insert_with(|| BlobPinRecord {
@@ -313,15 +342,64 @@ impl BlobVault {
 
     /// Registers an uploaded staging manifest (before SQL row commit) with `ref_count = 0`
     /// so `/blobs/{blob_id}` can resolve its chunk manifest immediately.
+    /// Unpinned (`ref_count == 0`) staged manifests expire after `staged_blob_ttl` (`15 min` default).
     pub fn register_staged_manifest(&self, manifest: BlobManifestRef) {
+        if !self.staged_since.read().is_empty() {
+            let _ = self.gc_expired_staged_blobs();
+        }
+        let blob_id = manifest.blob_id.clone();
         let mut guard = self.pins.write();
-        guard
-            .entry(manifest.blob_id.clone())
-            .or_insert(BlobPinRecord {
-                manifest,
-                ref_count: 0,
-                retain_until_hlc: 0,
+        let mut staged = self.staged_since.write();
+        let rec = guard.entry(blob_id.clone()).or_insert(BlobPinRecord {
+            manifest,
+            ref_count: 0,
+            retain_until_hlc: 0,
+        });
+        if rec.ref_count == 0 && rec.retain_until_hlc == 0 {
+            staged.entry(blob_id).or_insert_with(Instant::now);
+        }
+    }
+
+    /// Garbage-collects unreferenced single-shot / completed staged uploads (`ref_count == 0`
+    /// and `retain_until_hlc == 0`) that were never committed into a SQL row within `staged_blob_ttl`.
+    /// Returns the number of orphan staged blob manifests purged.
+    pub fn gc_expired_staged_blobs(&self) -> usize {
+        let now = Instant::now();
+        let ttl = self.staged_blob_ttl;
+        let (purged_count, candidate_chunks) = {
+            let mut pins_guard = self.pins.write();
+            let mut staged_guard = self.staged_since.write();
+            if staged_guard.is_empty() {
+                return 0;
+            }
+            let mut expired_blob_ids = Vec::new();
+            staged_guard.retain(|blob_id, staged_at| {
+                let Some(pin) = pins_guard.get(blob_id) else {
+                    return false;
+                };
+                if pin.ref_count > 0 || pin.retain_until_hlc > 0 {
+                    return false;
+                }
+                if now.duration_since(*staged_at) >= ttl {
+                    expired_blob_ids.push(blob_id.clone());
+                    false
+                } else {
+                    true
+                }
             });
+            if expired_blob_ids.is_empty() {
+                return 0;
+            }
+            let mut removed_hashes = Vec::new();
+            for bid in &expired_blob_ids {
+                if let Some(removed) = pins_guard.remove(bid) {
+                    removed_hashes.extend(removed.manifest.chunk_hashes);
+                }
+            }
+            (expired_blob_ids.len(), removed_hashes)
+        };
+        self.purge_orphan_chunks(&candidate_chunks);
+        purged_count
     }
 
     pub fn decrement_ref(&self, blob_id: &str) {
@@ -356,6 +434,7 @@ impl BlobVault {
                 });
             }
             let removed = guard.remove(blob_id).unwrap();
+            self.staged_since.write().remove(blob_id);
             let still_used: HashSet<String> = guard
                 .values()
                 .flat_map(|p| p.manifest.chunk_hashes.iter().cloned())
@@ -928,26 +1007,34 @@ impl BlobVault {
             });
         }
 
-        let chunk_sz = DEFAULT_CHUNK_SIZE as u64;
-        let first_chunk_idx = (start / chunk_sz) as usize;
-        let last_chunk_idx = (end_inclusive / chunk_sz) as usize;
         let expected_len = (end_inclusive - start + 1) as usize;
         let mut out = Vec::with_capacity(expected_len);
+        let mut cursor_offset: u64 = 0;
 
-        for idx in first_chunk_idx..=last_chunk_idx {
-            let chunk_hex = manifest.chunk_hashes.get(idx).ok_or_else(|| {
-                BlobVaultError::Chunk(ChunkStoreError::ChunkUnavailable(format!(
-                    "{}:chunk_{idx}",
-                    manifest.blob_id
-                )))
-            })?;
-            let chunk_pt = self.fetch_chunk_plaintext(chunk_hex).await?;
-            let chunk_global_start = (idx as u64) * chunk_sz;
-            let slice_start = start.saturating_sub(chunk_global_start) as usize;
-            let slice_end = ((end_inclusive - chunk_global_start + 1) as usize).min(chunk_pt.len());
-            if slice_start < slice_end {
-                out.extend_from_slice(&chunk_pt[slice_start..slice_end]);
+        for chunk_hex in &manifest.chunk_hashes {
+            if cursor_offset > end_inclusive {
+                break;
             }
+            if cursor_offset < start {
+                if let Some(pt_len) = self.chunks.local_plaintext_len(chunk_hex) {
+                    if cursor_offset + pt_len <= start {
+                        cursor_offset += pt_len;
+                        continue;
+                    }
+                }
+            }
+            let chunk_pt = self.fetch_chunk_plaintext(chunk_hex).await?;
+            let chunk_len = chunk_pt.len() as u64;
+            let chunk_end_excl = cursor_offset + chunk_len;
+            if chunk_end_excl > start && cursor_offset <= end_inclusive {
+                let slice_start = start.saturating_sub(cursor_offset) as usize;
+                let slice_end =
+                    ((end_inclusive - cursor_offset + 1) as usize).min(chunk_pt.len());
+                if slice_start < slice_end {
+                    out.extend_from_slice(&chunk_pt[slice_start..slice_end]);
+                }
+            }
+            cursor_offset = chunk_end_excl;
         }
 
         Ok(out)
@@ -983,34 +1070,40 @@ impl BlobVault {
         let vault = self.clone();
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(2);
         tokio::spawn(async move {
-            let chunk_sz = DEFAULT_CHUNK_SIZE as u64;
-            let first_chunk_idx = (start / chunk_sz) as usize;
-            let last_chunk_idx = (end_inclusive / chunk_sz) as usize;
+            let mut cursor_offset: u64 = 0;
 
-            for idx in first_chunk_idx..=last_chunk_idx {
-                let Some(chunk_hex) = manifest.chunk_hashes.get(idx) else {
-                    let _ = tx
-                        .send(Err(std::io::Error::new(
-                            std::io::ErrorKind::NotFound,
-                            format!("Missing chunk {idx}"),
-                        )))
-                        .await;
-                    return;
-                };
+            for chunk_hex in &manifest.chunk_hashes {
+                if cursor_offset > end_inclusive {
+                    break;
+                }
+                if cursor_offset < start {
+                    if let Some(pt_len) = vault.chunks.local_plaintext_len(chunk_hex) {
+                        if cursor_offset + pt_len <= start {
+                            cursor_offset += pt_len;
+                            continue;
+                        }
+                    }
+                }
                 match vault.fetch_chunk_plaintext(chunk_hex).await {
                     Ok(chunk_pt) => {
-                        let chunk_global_start = (idx as u64) * chunk_sz;
-                        let slice_start = start.saturating_sub(chunk_global_start) as usize;
-                        let slice_end =
-                            ((end_inclusive - chunk_global_start + 1) as usize).min(chunk_pt.len());
-                        if slice_start < slice_end
-                            && tx
-                                .send(Ok(Bytes::copy_from_slice(&chunk_pt[slice_start..slice_end])))
-                                .await
-                                .is_err()
-                        {
-                            return;
+                        let chunk_len = chunk_pt.len() as u64;
+                        let chunk_end_excl = cursor_offset + chunk_len;
+                        if chunk_end_excl > start && cursor_offset <= end_inclusive {
+                            let slice_start = start.saturating_sub(cursor_offset) as usize;
+                            let slice_end = ((end_inclusive - cursor_offset + 1) as usize)
+                                .min(chunk_pt.len());
+                            if slice_start < slice_end
+                                && tx
+                                    .send(Ok(Bytes::copy_from_slice(
+                                        &chunk_pt[slice_start..slice_end],
+                                    )))
+                                    .await
+                                    .is_err()
+                            {
+                                return;
+                            }
                         }
+                        cursor_offset = chunk_end_excl;
                     }
                     Err(e) => {
                         let _ = tx

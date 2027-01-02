@@ -61,11 +61,13 @@ pub use heartwood_bft::{
 };
 pub use multi_app::{
     HDR_APP_ID, HDR_ASSET_BLAKE3, HostedAppInstance, MultiAppPlatformManager,
+    derive_hosted_app_sub_dek,
 };
 pub use acme::{
     AcmeClusterOptions, DEFAULT_EC2_IMDS_ENDPOINT, DEFAULT_ROUTE53_ENDPOINT,
     LETS_ENCRYPT_PROD_DIRECTORY, LETS_ENCRYPT_STAGING_DIRECTORY, Route53CredentialsMode,
-    Route53Dns01Config, base64url_decode, base64url_encode, seal_cluster_tls_bundle,
+    Route53Dns01Config, base64url_decode, base64url_encode, compute_acme_backoff_delay,
+    parse_x509_der_validity_ms, parse_x509_pem_validity_ms, seal_cluster_tls_bundle,
     unseal_and_apply_tls_bundle_for_node,
 };
 pub use autoscale::{
@@ -81,7 +83,9 @@ pub use envelope::{
     SignedNodeTicketPubkey,
 };
 pub use heartwood_schema::HDR_PFS_SESSION_BIND;
-pub use heartwood_blobs::{DEFAULT_MAX_BLOB_SIZE_BYTES, MAX_ALLOWED_BLOB_CAP_BYTES};
+pub use heartwood_blobs::{
+    DEFAULT_MAX_BLOB_SIZE_BYTES, DEFAULT_STAGED_BLOB_TTL, MAX_ALLOWED_BLOB_CAP_BYTES,
+};
 pub use heartwood_btree::{BlobManifestRef, BlobValue, DataType, Value};
 pub use heartwood_gateway::CapabilityClaims as SideAppClaims;
 pub use heartwood_sql::{QueryResultSet, SqlParams};
@@ -559,6 +563,8 @@ pub struct RunningNodeHandle {
     pub http_addr: SocketAddr,
     pub mesh_addr: SocketAddr,
     sec_state: security::HttpSecurityState,
+    multi_app_mgr: Arc<multi_app::MultiAppPlatformManager>,
+    drain_grace_period: Duration,
     tls_resolver: Option<Arc<envelope::DynamicTlsCertResolver>>,
     acme_manual_trigger: Option<Arc<tokio::sync::Notify>>,
     ready_rx: watch::Receiver<bool>,
@@ -591,14 +597,29 @@ impl RunningNodeHandle {
     }
 
     pub async fn graceful_shutdown(&mut self) -> anyhow::Result<()> {
+        // 1. Immediately advertise `x-hw-node-draining: 1` on both platform and virtual-hosted app
+        //    responses (and `503` on `/readyz`) while keeping listeners and BFT consensus alive
+        //    during `drain_grace_period` so P2C clients steer away with zero connection resets!
+        self.sec_state
+            .node_draining
+            .store(true, Ordering::Release);
+        self.multi_app_mgr.mark_all_apps_draining();
+        if !self.drain_grace_period.is_zero() {
+            tokio::time::sleep(self.drain_grace_period).await;
+        }
+
+        // 2. Drain remaining ready Mysticeti waves and stop consensus proposals.
         self.bft.begin_graceful_drain().await;
+
+        // 3. Signal Axum HTTPS & Tonic mTLS mesh listeners to stop accepting new connections
+        //    and finish in-flight requests cleanly.
         if let Some(tx) = self.http_stop.take() {
             let _ = tx.send(());
         }
         if let Some(tx) = self.mesh_stop.take() {
             let _ = tx.send(());
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
         if let Some(t) = self.http_task.take() {
             t.abort();
         }
@@ -620,6 +641,11 @@ impl RunningNodeHandle {
         if let Some(t) = self.tls_watch_task.take() {
             t.abort();
         }
+
+        // 4. Flush clean `.hwd` + `checkpoint.manifest` checkpoints across the Platform DB and
+        //    all hosted primary vaults so cold restart requires zero WAL replay.
+        let _ = self.bft.db().storage().checkpoint();
+        self.multi_app_mgr.checkpoint_all_vaults();
         Ok(())
     }
 
@@ -687,6 +713,7 @@ pub struct HeartwoodApp {
     trusted_proxy_cidrs: Vec<String>,
     pow_difficulty_bits: u8,
     max_blob_size_bytes: u64,
+    drain_grace_period: Duration,
     node_role: NodeRole,
     autoscale_opts: Option<AutoscaleClusterOptions>,
     acme_opts: Option<AcmeClusterOptions>,
@@ -717,10 +744,19 @@ impl HeartwoodApp {
             trusted_proxy_cidrs: Vec::new(),
             pow_difficulty_bits: 14,
             max_blob_size_bytes: DEFAULT_MAX_BLOB_SIZE_BYTES,
+            drain_grace_period: Duration::ZERO,
             node_role: NodeRole::CoreValidator,
             autoscale_opts: None,
             acme_opts: None,
         }
+    }
+
+    /// Configures a P2C drain advertisement window (`x-hw-node-draining: 1` + `/readyz` `503`)
+    /// held open while the node continues serving in-flight requests and consensus before listener
+    /// shutdown (e.g., `Duration::from_secs(2)` for zero-drop `systemctl restart` rollouts).
+    pub fn drain_grace_period(mut self, grace: Duration) -> Self {
+        self.drain_grace_period = grace;
+        self
     }
 
     /// Configures built-in BFT-replicated RFC 8555 ACME v2 (`TLS-ALPN-01` + Route 53 `DNS-01`
@@ -1181,6 +1217,7 @@ impl HeartwoodApp {
 
         let bft_health = Arc::clone(&bft);
         let bft_ready = Arc::clone(&bft);
+        let sec_ready = sec_state.clone();
         let bft_status = Arc::clone(&bft);
         let bft_metrics = Arc::clone(&bft);
         let platform_metrics = self.platform_name.clone();
@@ -1225,6 +1262,7 @@ impl HeartwoodApp {
             self.require_authenticated_blob_uploads,
             bft.db().clone(),
             Arc::clone(&bft),
+            Arc::clone(&mesh),
             ctx.clone(),
             blobs,
             cap_authority,
@@ -1351,8 +1389,9 @@ impl HeartwoodApp {
                 get(move || {
                     let b = Arc::clone(&bft_ready);
                     let rf = Arc::clone(&ready_flag_route);
+                    let sr = sec_ready.clone();
                     async move {
-                        if b.is_draining() {
+                        if b.is_draining() || sr.node_draining.load(Ordering::Acquire) {
                             (
                                 StatusCode::SERVICE_UNAVAILABLE,
                                 Json(serde_json::json!({"ready": false, "draining": true})),
@@ -1589,6 +1628,7 @@ impl HeartwoodApp {
                     for ts_cmd in ctx_arch.db().prepare_timeseries_retention_commands(now_ms) {
                         let _ = ctx_arch.bft.submit_write(ts_cmd).await;
                     }
+                    let _ = ctx_arch.blobs().gc_expired_staged_blobs();
                     archiver_mgr.run_periodic_maintenance(now_ms).await;
                     let _ = ctx_arch.blobs().repair_local_replica_chunks().await;
                 }
@@ -1624,6 +1664,8 @@ impl HeartwoodApp {
             http_addr: bound_http_addr,
             mesh_addr: bound_mesh_addr,
             sec_state,
+            multi_app_mgr,
+            drain_grace_period: self.drain_grace_period,
             tls_resolver: tls_resolver_opt,
             acme_manual_trigger,
             ready_rx,
@@ -1641,15 +1683,41 @@ impl HeartwoodApp {
 
     pub async fn run_until_signal(self, cfg: NodeRuntimeConfig) -> anyhow::Result<()> {
         let mut handle = self.start_node(cfg).await?;
+        handle.wait_ready(Duration::from_secs(30)).await?;
         tracing::info!(
             node_id = handle.context.node_id(),
             http = %handle.http_addr,
             mesh = %handle.mesh_addr,
             "HeartwoodApp BFT node online"
         );
-        tokio::signal::ctrl_c().await?;
-        tracing::info!("Received shutdown signal; draining HeartwoodApp node cleanly...");
+        let sig_name = wait_for_shutdown_signal().await?;
+        tracing::info!(
+            node_id = handle.context.node_id(),
+            signal = sig_name,
+            drain_grace_ms = handle.drain_grace_period.as_millis() as u64,
+            "Received shutdown signal; advertising x-hw-node-draining: 1 and draining cleanly..."
+        );
         handle.graceful_shutdown().await
+    }
+}
+
+/// Awaits either `SIGINT` (`Ctrl+C`) or Unix `SIGTERM` (`systemctl stop` / `systemctl restart` /
+/// container stop) so production validator daemons drain P2C traffic and flush checkpoints cleanly.
+pub async fn wait_for_shutdown_signal() -> anyhow::Result<&'static str> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate())?;
+        let mut sigint = signal(SignalKind::interrupt())?;
+        tokio::select! {
+            _ = sigterm.recv() => Ok("SIGTERM"),
+            _ = sigint.recv() => Ok("SIGINT"),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await?;
+        Ok("SIGINT")
     }
 }
 
@@ -1791,8 +1859,7 @@ impl BlobUploadAuthenticator for HeartwoodBlobUploadAuthenticator {
                     &[],
                     &[],
                 )?;
-                let snap = self.db.storage().latest_snapshot();
-                let roles_map = HeartwoodDatabase::read_all_admin_roles_on(&*snap, None);
+                let roles_map = self.db.cached_admin_roles();
                 let allowed = admin.is_superadmin()
                     || admin.has_permission(&roles_map, "blobs:write")
                     || admin
@@ -1890,8 +1957,7 @@ impl BlobUploadAuthenticator for HeartwoodBlobUploadAuthenticator {
                     &[],
                     &[],
                 )?;
-                let snap = self.db.storage().latest_snapshot();
-                let roles_map = HeartwoodDatabase::read_all_admin_roles_on(&*snap, None);
+                let roles_map = self.db.cached_admin_roles();
                 let allowed = admin.is_superadmin()
                     || admin.has_permission(&roles_map, "blobs:read")
                     || admin.has_permission(&roles_map, "blobs:write")
@@ -1922,8 +1988,7 @@ impl BlobUploadAuthenticator for HeartwoodBlobUploadAuthenticator {
                     &[],
                     &[],
                 )?;
-                let snap = self.db.storage().latest_snapshot();
-                let roles_map = HeartwoodDatabase::read_all_service_roles_on(&*snap, None);
+                let roles_map = self.db.cached_service_roles();
                 let can_read = svc.effective_mode(&roles_map).allows_queries_and_streams()
                     || svc.has_permission(&roles_map, "blobs:read")
                     || svc.has_permission(&roles_map, "blobs:write");

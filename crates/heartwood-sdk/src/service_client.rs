@@ -40,6 +40,21 @@ use crate::{BlobManifestDto, ChangeEventDoc, SideAppSdkError};
 pub use heartwood_bft::ServiceAccessMode as SdkServiceAccessMode;
 const CHUNKED_BLOB_UPLOAD_THRESHOLD: usize = 512 * 1024;
 const BLOB_UPLOAD_CHUNK_SIZE: usize = 1024 * 1024;
+const BLOB_DOWNLOAD_RANGE_CHUNK_SIZE: u64 = 2 * 1024 * 1024;
+
+fn parse_content_range_header(hdr: &str) -> Option<(u64, u64, u64)> {
+    let rest = hdr.trim().strip_prefix("bytes ")?;
+    let (span, total_s) = rest.split_once('/')?;
+    let (start_s, end_s) = span.split_once('-')?;
+    let start: u64 = start_s.trim().parse().ok()?;
+    let end: u64 = end_s.trim().parse().ok()?;
+    let total: u64 = total_s.trim().parse().ok()?;
+    if start <= end && end < total {
+        Some((start, end, total))
+    } else {
+        None
+    }
+}
 
 fn current_unix_ms() -> u64 {
     SystemTime::now()
@@ -178,6 +193,10 @@ pub struct ServiceClientConfig {
     /// Optional virtual-hosted SNI/Host domain (e.g. `Some("pay.apps.yourdomain.com")`) so
     /// dynamically discovered Elastic Replicas automatically connect using the app's virtual host!
     pub virtual_host_domain: Option<String>,
+    /// Optional explicit virtual-hosted `app_id` (`x-hw-app-id: <app_id>`), enabling Browser WASM
+    /// and multi-VM `:443` clients to connect directly to per-node wildcard hostnames
+    /// (`node1.apps.yourdomain.com`, `rep101.apps.yourdomain.com`) with zero DNS override tricks!
+    pub target_app_id: Option<String>,
     /// Optional static `hostname -> IpAddr` overrides (preserving per-node ports).
     pub dns_overrides: Vec<(String, IpAddr)>,
     /// Logical worker consumer group name for durable `_stream_acks` cursors (default `"default"`).
@@ -196,6 +215,7 @@ impl ServiceClientConfig {
             roster_pubkeys_hex,
             ca_pem: None,
             virtual_host_domain: None,
+            target_app_id: None,
             dns_overrides: Vec::new(),
             consumer_group: "default".into(),
         }
@@ -208,6 +228,11 @@ impl ServiceClientConfig {
 
     pub fn with_virtual_host_domain(mut self, domain: impl Into<String>) -> Self {
         self.virtual_host_domain = Some(domain.into());
+        self
+    }
+
+    pub fn with_app_id(mut self, app_id: impl Into<String>) -> Self {
+        self.target_app_id = Some(app_id.into());
         self
     }
 
@@ -265,13 +290,14 @@ impl HeartwoodServiceClient {
         cfg: ServiceClientConfig,
         identity: ServiceIdentity,
     ) -> Result<Self, SideAppSdkError> {
-        let transport = PfsClusterTransport::connect_with_options(
+        let transport = PfsClusterTransport::connect_with_app_options(
             cfg.platform,
             cfg.ca_pem.as_deref(),
             cfg.endpoints,
             cfg.roster_pubkeys_hex,
             None,
             cfg.virtual_host_domain,
+            cfg.target_app_id,
             &cfg.dns_overrides,
         )
         .await
@@ -702,8 +728,10 @@ impl HeartwoodServiceClient {
         serde_json::from_slice(&b_f).map_err(|e| SideAppSdkError::Serialization(e.to_string()))
     }
 
-    /// Downloads a blob over PFS authenticated via `Ed25519` `ServicePrincipal` headers
-    /// (or via an explicit `/blobs/<id>?expires=...&sig=...` signed URL path when provided).
+    /// Downloads a blob over PFS in bounded `<= 2 MiB` HTTP `Range` chunks authenticated via
+    /// `Ed25519` `ServicePrincipal` headers (or via an explicit `/blobs/<id>?expires=...&sig=...`
+    /// signed URL path), completing `<= 2 MiB` blobs in a single round-trip while avoiding
+    /// monolithic `32 MiB` PFS response buffers on multi-chunk KYC/document blobs.
     pub async fn download_blob(
         &self,
         blob_id_or_signed_path: &str,
@@ -716,33 +744,81 @@ impl HeartwoodServiceClient {
         } else {
             (format!("/blobs/{blob_id_or_signed_path}"), None)
         };
-        let (status, bytes, _) = if query_opt.is_some() {
-            self.transport
-                .request_bytes(Method::GET, &path, query_opt.as_deref(), &[], b"")
-                .await
-                .map_err(|e| SideAppSdkError::ApiRejected {
-                    status: 503,
-                    body: e,
-                })?
-        } else {
-            let ep_id = format!("GET {path}");
-            let id_ref = Arc::clone(&self.identity);
-            let signer = move |pfs_sid: &str| id_ref.sign_pfs_headers(pfs_sid, &ep_id, b"");
-            self.transport
-                .request_bytes_with_signer(Method::GET, &path, None, &[], Some(&signer), b"")
-                .await
-                .map_err(|e| SideAppSdkError::ApiRejected {
-                    status: 503,
-                    body: e,
-                })?
-        };
-        if !(200..300).contains(&status) {
-            return Err(SideAppSdkError::ApiRejected {
-                status,
-                body: String::from_utf8_lossy(&bytes).to_string(),
-            });
+
+        let mut assembled = Vec::new();
+        let mut next_start: u64 = 0;
+        let mut pinned_ep: Option<String> = None;
+
+        loop {
+            let range_end = next_start + BLOB_DOWNLOAD_RANGE_CHUNK_SIZE - 1;
+            let range_hdr = format!("bytes={next_start}-{range_end}");
+            let (status, chunk_bytes, content_range_opt, served_ep) = if query_opt.is_some() {
+                self.transport
+                    .request_range_chunk_with_signer(
+                        pinned_ep.as_deref(),
+                        &path,
+                        query_opt.as_deref(),
+                        &range_hdr,
+                        None,
+                    )
+                    .await
+                    .map_err(|e| SideAppSdkError::ApiRejected {
+                        status: 503,
+                        body: e,
+                    })?
+            } else {
+                let ep_id = format!("GET {path}");
+                let id_ref = Arc::clone(&self.identity);
+                let signer =
+                    move |pfs_sid: &str| id_ref.sign_pfs_headers(pfs_sid, &ep_id, b"");
+                self.transport
+                    .request_range_chunk_with_signer(
+                        pinned_ep.as_deref(),
+                        &path,
+                        None,
+                        &range_hdr,
+                        Some(&signer),
+                    )
+                    .await
+                    .map_err(|e| SideAppSdkError::ApiRejected {
+                        status: 503,
+                        body: e,
+                    })?
+            };
+
+            if status == 200 {
+                // Empty 0-byte blob or full un-ranged response
+                return Ok(chunk_bytes);
+            }
+            if status != 206 {
+                return Err(SideAppSdkError::ApiRejected {
+                    status,
+                    body: String::from_utf8_lossy(&chunk_bytes).to_string(),
+                });
+            }
+
+            let Some((start, end, total)) = content_range_opt
+                .as_deref()
+                .and_then(parse_content_range_header)
+            else {
+                return Ok(chunk_bytes);
+            };
+            if start != next_start || chunk_bytes.len() as u64 != (end - start + 1) {
+                return Err(SideAppSdkError::Serialization(format!(
+                    "Malformed Content-Range slice on {path}: start={start} end={end} got_len={}",
+                    chunk_bytes.len()
+                )));
+            }
+            if assembled.is_empty() {
+                assembled.reserve(total as usize);
+            }
+            assembled.extend_from_slice(&chunk_bytes);
+            if end + 1 >= total {
+                return Ok(assembled);
+            }
+            next_start = end + 1;
+            pinned_ep = Some(served_ep);
         }
-        Ok(bytes)
     }
 
     /// Requests a consensus-audited `@e2ee` decryption grant (`POST /service/v1/e2ee/decrypt-grant`),

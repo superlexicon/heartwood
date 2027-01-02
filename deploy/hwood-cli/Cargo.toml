@@ -11,7 +11,9 @@ path = "src/main.rs"
 anyhow.workspace = true
 blake3.workspace = true
 clap.workspace = true
+hex.workspace = true
 reqwest.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
@@ -21,8 +23,13 @@ uuid.workspace = true
 heartwood.workspace = true
 heartwood-bft.workspace = true
 heartwood-blobs.workspace = true
+heartwood-client-core = { path = "../../crates/heartwood-client-core" }
 heartwood-mesh.workspace = true
 heartwood-sdk.workspace = true
 heartwood-storage.workspace = true
+heartwood-wal.workspace = true
 reference-core-api = { path = "../../apps/reference-core-api" }
 reference-side-app = { path = "../../apps/reference-side-app" }
+
+[dev-dependencies]
+axum.workspace = true

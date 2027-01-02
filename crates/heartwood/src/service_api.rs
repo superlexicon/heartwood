@@ -168,6 +168,14 @@ pub fn authorize_service_readonly_select(
     roles_map: &BTreeMap<String, ServiceRoleRecord>,
     sql: &str,
 ) -> Result<BTreeSet<String>, (StatusCode, String)> {
+    authorize_and_parse_service_select(svc, roles_map, sql).map(|(tables, _)| tables)
+}
+
+pub fn authorize_and_parse_service_select(
+    svc: &ServiceAccountRecord,
+    roles_map: &BTreeMap<String, ServiceRoleRecord>,
+    sql: &str,
+) -> Result<(BTreeSet<String>, SelectStmt), (StatusCode, String)> {
     let mode = svc.effective_mode(roles_map);
     if !mode.allows_queries_and_streams() {
         return Err((
@@ -180,7 +188,7 @@ pub fn authorize_service_readonly_select(
         ));
     }
 
-    let stmts = parse_sql(sql).map_err(|e| {
+    let mut stmts = parse_sql(sql).map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
             format!("Invalid SQL query syntax: {e}"),
@@ -192,7 +200,7 @@ pub fn authorize_service_readonly_select(
             "POST /service/v1/sql/query strictly permits a single read-only SELECT statement (multi-statement batches are forbidden)".into(),
         ));
     }
-    let Statement::Select(ref sel) = stmts[0] else {
+    let Statement::Select(sel) = stmts.remove(0) else {
         return Err((
             StatusCode::FORBIDDEN,
             "Raw SQL mutations/DDL are forbidden on /service/v1/sql/query; invoke compiled .hws auth: service(...) endpoints for mutations".into(),
@@ -200,7 +208,7 @@ pub fn authorize_service_readonly_select(
     };
 
     let mut referenced_tables = BTreeSet::new();
-    collect_select_tables(sel, &mut referenced_tables);
+    collect_select_tables(&sel, &mut referenced_tables);
     if referenced_tables.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -219,7 +227,7 @@ pub fn authorize_service_readonly_select(
             ));
         }
     }
-    Ok(referenced_tables)
+    Ok((referenced_tables, sel))
 }
 
 fn redacted_columns_for_tables(
@@ -522,10 +530,9 @@ pub fn service_v1_router(
                         }
                     };
 
-                    let snap = db.storage().latest_snapshot();
-                    let roles_map = HeartwoodDatabase::read_all_service_roles_on(&*snap, None);
-                    let referenced_tables =
-                        match authorize_service_readonly_select(&svc, &roles_map, &req.sql) {
+                    let roles_map = db.cached_service_roles();
+                    let (referenced_tables, parsed_sel) =
+                        match authorize_and_parse_service_select(&svc, &roles_map, &req.sql) {
                             Ok(t) => t,
                             Err((st, msg)) => {
                                 return (st, Json(serde_json::json!({ "error": msg })))
@@ -540,15 +547,30 @@ pub fn service_v1_router(
                         .unwrap_or(0);
                     let target_min_lsn = req.min_lsn.max(hdr_min_lsn);
                     if req.linearizable {
-                        if let Err(e) = ctx.bft.ensure_linearizable_lsn().await {
-                            return (
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                Json(serde_json::json!({ "error": e.to_string() })),
-                            )
-                                .into_response();
+                        match ctx.bft.ensure_linearizable_lsn().await {
+                            Ok(quorum_head) => {
+                                if ctx.bft.is_elastic_replica() && quorum_head > ctx.bft.db().applied_lsn() {
+                                    let _ = ctx.bft.sync_replica_to_quorum_head().await;
+                                }
+                                let _ = ctx
+                                    .bft
+                                    .db()
+                                    .wait_for_lsn(quorum_head, Duration::from_secs(3))
+                                    .await;
+                            }
+                            Err(e) => {
+                                return (
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    Json(serde_json::json!({ "error": e.to_string() })),
+                                )
+                                    .into_response();
+                            }
                         }
                     }
                     if target_min_lsn > 0 {
+                        if ctx.bft.is_elastic_replica() && target_min_lsn > db.applied_lsn() {
+                            let _ = ctx.bft.sync_replica_to_quorum_head().await;
+                        }
                         if let Err(e) = db
                             .wait_for_lsn(target_min_lsn, Duration::from_secs(3))
                             .await
@@ -561,30 +583,79 @@ pub fn service_v1_router(
                         }
                     }
 
-                    let params = SqlParams::from_json_value(&req.params);
-                    let (applied_lsn, rs) = match db.query_sql_async(&req.sql, &params).await {
-                        Ok(v) => v,
-                        Err(e) => {
+                    // Re-verify service principal liveness & permissions AFTER linearizable / causal catch-up
+                    // so emergency `SetAccountFreeze` and `RevokeServiceAccount` waves take effect with zero
+                    // stale-read window on non-voting Elastic Edge-Replicas!
+                    if req.linearizable || target_min_lsn > 0 {
+                        let post_snap = db.storage().latest_snapshot();
+                        let Some(live_svc) =
+                            db.resolve_service_account_on(&*post_snap, None, &svc.service_id)
+                        else {
                             return (
-                                StatusCode::BAD_REQUEST,
-                                Json(serde_json::json!({ "error": e.to_string() })),
+                                StatusCode::UNAUTHORIZED,
+                                Json(serde_json::json!({
+                                    "error": format!("Unknown service principal '{}'", svc.service_id)
+                                })),
+                            )
+                                .into_response();
+                        };
+                        if !live_svc.is_active() {
+                            return (
+                                StatusCode::FORBIDDEN,
+                                Json(serde_json::json!({
+                                    "error": format!(
+                                        "Service principal '{}' is revoked/frozen: {}",
+                                        live_svc.service_id,
+                                        live_svc.revoked_reason.as_deref().unwrap_or("revoked")
+                                    )
+                                })),
                             )
                                 .into_response();
                         }
-                    };
+                    }
 
-                    let catalog = db.catalog_snapshot();
-                    let redacted_cols =
-                        redacted_columns_for_tables(&catalog, &referenced_tables, &svc, &roles_map);
                     let max_rows = req
                         .max_rows
                         .unwrap_or(DEFAULT_SERVICE_QUERY_MAX_ROWS)
                         .clamp(1, HARD_MAX_SERVICE_QUERY_ROWS);
-                    let mut json_rows = rs.to_json_rows();
-                    let truncated = json_rows.len() > max_rows;
-                    if truncated {
-                        json_rows.truncate(max_rows);
-                    }
+                    let params = SqlParams::from_json_value(&req.params);
+                    let (applied_lsn, columns, mut json_rows, truncated) =
+                        if parsed_sel.include_archive {
+                            let (lsn, mut rs) = match db.query_sql_async(&req.sql, &params).await {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    return (
+                                        StatusCode::BAD_REQUEST,
+                                        Json(serde_json::json!({ "error": e.to_string() })),
+                                    )
+                                        .into_response();
+                                }
+                            };
+                            let trunc = rs.rows.len() > max_rows;
+                            if trunc {
+                                rs.rows.truncate(max_rows);
+                            }
+                            let jrows = rs.to_json_rows();
+                            (lsn, rs.columns, jrows, trunc)
+                        } else {
+                            match db
+                                .query_select_stmt_bounded_blocking(parsed_sel, params, max_rows)
+                                .await
+                            {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    return (
+                                        StatusCode::BAD_REQUEST,
+                                        Json(serde_json::json!({ "error": e.to_string() })),
+                                    )
+                                        .into_response();
+                                }
+                            }
+                        };
+
+                    let catalog = db.catalog_snapshot();
+                    let redacted_cols =
+                        redacted_columns_for_tables(&catalog, &referenced_tables, &svc, &roles_map);
                     if !redacted_cols.is_empty() {
                         for row in &mut json_rows {
                             if let serde_json::Value::Object(map) = row {
@@ -603,7 +674,7 @@ pub fn service_v1_router(
                         Json(ServiceSqlQueryResp {
                             applied_lsn,
                             served_by_node: ctx.bft.node_id(),
-                            columns: rs.columns,
+                            columns,
                             rows: json_rows,
                             truncated,
                         }),
@@ -653,8 +724,7 @@ pub fn service_v1_router(
                         .get("consumer_group")
                         .cloned()
                         .unwrap_or_else(|| "default".into());
-                    let snap = db.storage().latest_snapshot();
-                    let roles_map = HeartwoodDatabase::read_all_service_roles_on(&*snap, None);
+                    let roles_map = db.cached_service_roles();
                     let row_scope =
                         match authorize_service_changes_scope(&svc, &roles_map, &target) {
                             Ok(s) => s,
@@ -760,8 +830,7 @@ pub fn service_v1_router(
                         .get("consumer_group")
                         .cloned()
                         .unwrap_or_else(|| "default".into());
-                    let snap = db.storage().latest_snapshot();
-                    let roles_map = HeartwoodDatabase::read_all_service_roles_on(&*snap, None);
+                    let roles_map = db.cached_service_roles();
                     let row_scope =
                         match authorize_service_changes_scope(&svc, &roles_map, &target) {
                             Ok(s) => s,
@@ -822,7 +891,7 @@ pub fn service_v1_router(
                                     if !live_svc.is_active() {
                                         break;
                                     }
-                                    let live_roles = HeartwoodDatabase::read_all_service_roles_on(&*snap, None);
+                                    let live_roles = db_watch.cached_service_roles();
                                     if authorize_service_changes_scope(&live_svc, &live_roles, &target).is_err() {
                                         break;
                                     }
@@ -908,8 +977,7 @@ pub fn service_v1_router(
                         .get("consumer_group")
                         .cloned()
                         .unwrap_or_else(|| "default".into());
-                    let snap = db.storage().latest_snapshot();
-                    let roles_map = HeartwoodDatabase::read_all_service_roles_on(&*snap, None);
+                    let roles_map = db.cached_service_roles();
                     if let Err((st, msg)) =
                         authorize_service_changes_scope(&svc, &roles_map, &target)
                     {
@@ -966,8 +1034,7 @@ pub fn service_v1_router(
                                 .into_response();
                         }
                     };
-                    let snap = db.storage().latest_snapshot();
-                    let roles_map = HeartwoodDatabase::read_all_service_roles_on(&*snap, None);
+                    let roles_map = db.cached_service_roles();
                     if let Err((st, msg)) =
                         authorize_service_changes_scope(&svc, &roles_map, &req.target)
                     {

@@ -5,12 +5,13 @@ pub mod vault;
 
 pub use chunk_store::{
     BoxChunkFuture, ChunkStoreError, DEFAULT_CHUNK_SIZE, LocalChunkStore, LocalOnlyChunkMesh,
-    PeerChunkMesh, select_replica_nodes,
+    PeerChunkMesh, ScopedPeerChunkMesh, select_replica_nodes,
 };
 pub use vault::{
     BlobPinRecord, BlobUploadAuthenticator, BlobVault, BlobVaultError,
     DEFAULT_MAX_ACTOR_UPLOAD_BYTES_PER_MIN, DEFAULT_MAX_BLOB_SIZE_BYTES,
-    DEFAULT_MAX_UPLOADS_PER_ACTOR, MAX_ALLOWED_BLOB_CAP_BYTES, SignedBlobQuery, blob_router,
+    DEFAULT_MAX_UPLOADS_PER_ACTOR, DEFAULT_STAGED_BLOB_TTL, MAX_ALLOWED_BLOB_CAP_BYTES,
+    SignedBlobQuery, blob_router,
 };
 
 #[cfg(test)]
@@ -174,5 +175,40 @@ mod tests {
                 .await,
             Err(BlobVaultError::UploadQuotaExceeded(_))
         ));
+
+        // 9. Verify Orphan Staged-Blob TTL Garbage Collection (`gc_expired_staged_blobs`):
+        //    Unreferenced (`ref_count == 0`) uploads expire and purge `.chk` files from disk,
+        //    while SQL-pinned (`ref_count >= 1`) blobs are strictly preserved!
+        let ttl_vault = BlobVault::open_standalone(&dir.path().join("ttl_vault"), b"ttl-dek")
+            .unwrap()
+            .with_staged_blob_ttl(std::time::Duration::from_millis(50));
+        let orphan_manifest = ttl_vault
+            .upload_blob("image/png", &[0x5Au8; 16_384])
+            .await
+            .unwrap();
+        let pinned_manifest = ttl_vault
+            .upload_blob("application/pdf", &[0xA5u8; 16_384])
+            .await
+            .unwrap();
+        ttl_vault.pin_manifest(pinned_manifest.clone(), 0);
+        assert!(ttl_vault.get_pin(&orphan_manifest.blob_id).is_some());
+        assert!(ttl_vault.chunk_store().has_chunk(&orphan_manifest.chunk_hashes[0]));
+
+        tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+        let purged = ttl_vault.gc_expired_staged_blobs();
+        assert_eq!(purged, 1, "Expected 1 expired orphan staged blob purged");
+        assert!(ttl_vault.get_pin(&orphan_manifest.blob_id).is_none());
+        assert!(
+            !ttl_vault
+                .chunk_store()
+                .has_chunk(&orphan_manifest.chunk_hashes[0]),
+            "Orphan staged blob chunk must be physically deleted from disk after TTL"
+        );
+        // Pinned blob must remain completely intact!
+        let (_, pinned_read) = ttl_vault
+            .read_blob_by_id(&pinned_manifest.blob_id)
+            .await
+            .unwrap();
+        assert_eq!(pinned_read.len(), 16_384);
     }
 }

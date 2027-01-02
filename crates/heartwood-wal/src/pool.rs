@@ -574,6 +574,72 @@ impl StorageManager {
         self.disk_cipher.read().is_some()
     }
 
+    /// Atomically persists a node-local secret file (e.g., cached ACME P-256 account PKCS#8)
+    /// inside `data_dir` with `0600` Unix permissions and `ChaCha20-Poly1305` DEK encryption
+    /// when disk encryption is active.
+    pub fn seal_local_secret_file(
+        &self,
+        filename: &str,
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<(), WalError> {
+        let dst = self.data_dir.join(filename);
+        let tmp = self.data_dir.join(format!("{filename}.tmp"));
+        let disk_bytes = match self.disk_cipher.read().as_ref() {
+            Some(cipher) => {
+                let enc = cipher.encrypt_frame(aad, plaintext)?;
+                let mut out = Vec::with_capacity(ENCRYPTED_MANIFEST_MAGIC.len() + enc.len());
+                out.extend_from_slice(&ENCRYPTED_MANIFEST_MAGIC);
+                out.extend_from_slice(&enc);
+                out
+            }
+            None => plaintext.to_vec(),
+        };
+        {
+            let mut opts = OpenOptions::new();
+            opts.create(true).write(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
+            f.write_all(&disk_bytes)?;
+            f.sync_data()?;
+        }
+        std::fs::rename(&tmp, &dst)?;
+        Ok(())
+    }
+
+    /// Reads and decrypts a node-local secret file sealed via [`Self::seal_local_secret_file`].
+    pub fn open_local_secret_file(
+        &self,
+        filename: &str,
+        aad: &[u8],
+    ) -> Result<Option<Vec<u8>>, WalError> {
+        let path = self.data_dir.join(filename);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw = std::fs::read(&path)?;
+        if raw.starts_with(&ENCRYPTED_MANIFEST_MAGIC) {
+            let guard = self.disk_cipher.read();
+            let cipher = guard.as_ref().ok_or_else(|| {
+                WalError::DiskDecryptionFailed(format!(
+                    "Encrypted secret file '{filename}' opened without disk encryption key"
+                ))
+            })?;
+            let plain = cipher.decrypt_frame(aad, &raw[ENCRYPTED_MANIFEST_MAGIC.len()..])?;
+            Ok(Some(plain))
+        } else if self.disk_cipher.read().is_some() {
+            Err(WalError::DiskDecryptionFailed(format!(
+                "Unencrypted secret file '{filename}' rejected while disk encryption is active"
+            )))
+        } else {
+            Ok(Some(raw))
+        }
+    }
+
     /// Live, zero-downtime `ChaCha20-Poly1305` disk Data-Encryption-Key (DEK) rotation:
     /// hydrates all live pages using the previous key, atomically re-encrypts every `.hwd` space
     /// file via temp+`sync_data`+`rename`, re-seals `checkpoint.manifest`, and resets `redo.wal`
@@ -581,6 +647,7 @@ impl StorageManager {
     pub fn rotate_disk_encryption_key(&self, new_dek: [u8; 32]) -> Result<(), WalError> {
         let mut writer = self.writer.lock();
         let cur_snap = Arc::clone(&self.active_snapshot.read());
+        let prev_cipher = writer.disk_cipher.clone();
         let new_cipher = Arc::new(PageDiskCipher::new(new_dek));
 
         let mut hydrated_spaces: BTreeMap<u32, Arc<Vec<Option<Arc<Page>>>>> = BTreeMap::new();
@@ -618,6 +685,52 @@ impl StorageManager {
         writer.dirty_space_pages.clear();
         writer.disk_cipher = Some(Arc::clone(&new_cipher));
         *self.disk_cipher.write() = Some(Arc::clone(&new_cipher));
+
+        // Re-encrypt any node-local `.hwsec` secret files (e.g., cached ACME account keys)
+        // under `new_cipher` so zero stale-DEK artifacts remain on disk.
+        if let Ok(entries) = std::fs::read_dir(&self.data_dir) {
+            for entry in entries.flatten() {
+                let fname = entry.file_name().to_string_lossy().to_string();
+                if !fname.ends_with(".hwsec") {
+                    continue;
+                }
+                let aad = format!("HW_LOCAL_SECRET_V1:{fname}");
+                if let Ok(raw) = std::fs::read(entry.path()) {
+                    let plain_opt = if raw.starts_with(&ENCRYPTED_MANIFEST_MAGIC) {
+                        prev_cipher.as_ref().and_then(|old_c| {
+                            old_c
+                                .decrypt_frame(
+                                    aad.as_bytes(),
+                                    &raw[ENCRYPTED_MANIFEST_MAGIC.len()..],
+                                )
+                                .ok()
+                        })
+                    } else {
+                        Some(raw)
+                    };
+                    if let Some(mut plain) = plain_opt {
+                        if let Ok(enc) = new_cipher.encrypt_frame(aad.as_bytes(), &plain) {
+                            let mut out =
+                                Vec::with_capacity(ENCRYPTED_MANIFEST_MAGIC.len() + enc.len());
+                            out.extend_from_slice(&ENCRYPTED_MANIFEST_MAGIC);
+                            out.extend_from_slice(&enc);
+                            let tmp = self.data_dir.join(format!("{fname}.rot.tmp"));
+                            if let Ok(mut f) = OpenOptions::new()
+                                .create(true)
+                                .write(true)
+                                .truncate(true)
+                                .open(&tmp)
+                            {
+                                if f.write_all(&out).is_ok() && f.sync_data().is_ok() {
+                                    let _ = std::fs::rename(&tmp, entry.path());
+                                }
+                            }
+                        }
+                        crate::wipe_slice(&mut plain);
+                    }
+                }
+            }
+        }
 
         let manifest = CheckpointManifest {
             checkpoint_lsn: cur_snap.lsn,

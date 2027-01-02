@@ -1,4 +1,6 @@
-use std::net::{SocketAddr, TcpListener};
+mod ops_cli;
+
+use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -11,10 +13,10 @@ use heartwood::{
     ClusterGenesisConfig, FrameworkError, GenesisDurability, GenesisGovernance, GenesisNetwork,
     GenesisRetention, GovernanceAuthority, NodeRuntimeConfig, ReadMode, RunningNodeHandle,
     SecurityProfile, SqlParams, SuperadminEntry, canonical_superadmin_pop_bytes,
-    derive_cluster_peer,
+    derive_cluster_peer, derive_hosted_app_sub_dek,
 };
 use heartwood_bft::ConsensusError;
-use heartwood_blobs::BlobVaultError;
+use heartwood_blobs::{BlobVault, BlobVaultError, LocalChunkStore, LocalOnlyChunkMesh};
 use heartwood_mesh::PlatformRootCa;
 use heartwood_sdk::{SideAppClient, SideAppSdkError};
 use heartwood_storage::{
@@ -64,13 +66,13 @@ enum Command {
         #[arg(long, default_value_t = false)]
         generate_demo_superadmins: bool,
         /// Require Ed25519 proof-of-possession signature for every superadmin key
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)]
         require_pop: bool,
         /// Hardware `fdatasync` group-commit durability (`true` for RPO=0 across datacenter power loss)
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)]
         sync_wal: bool,
         /// Require signed URLs for blob downloads
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)]
         require_signed_blob_urls: bool,
         /// Unified HTTPS/HTTP API, SSE, and signed Admin/Governance port
         #[arg(long, default_value_t = 18080)]
@@ -100,8 +102,29 @@ enum Command {
         /// Defaults to distinct multi-provider domains (`aws`, `gcp`, `azure`, `hetzner`, `oci`, ...).
         #[arg(long = "provider")]
         providers: Vec<String>,
+        /// Repeatable explicit multi-VM validator peer spec overriding template hostnames:
+        /// `--peer <node_id>,<provider>,<mesh_host:port>,<https_url>`
+        #[arg(long = "peer")]
+        peers: Vec<String>,
+        /// Optional repeatable Elastic Standby Replica `node_id`s (e.g. `--standby-node-id 101`)
+        /// to pre-issue SPIFFE mTLS certs (`node_101.crt`/`.key`) and `0600` `node_101_ed25519.key`
+        #[arg(long = "standby-node-id")]
+        standby_node_ids: Vec<u64>,
         #[arg(long, default_value = "./cluster-init")]
         out_dir: PathBuf,
+    },
+    /// Runs a single production Heartwood Core Validator daemon (`systemd` service entrypoint)
+    /// with `0600` disk DEK, `Ed25519` identity, ACME TLS, Autoscale, and `SIGTERM` P2C drain
+    Serve(ops_cli::ServeArgs),
+    /// Multi-app virtual hosting, live `.hws` schema hot-upgrade, and atomic `BLAKE3` static bundle CLI
+    App {
+        #[command(subcommand)]
+        action: ops_cli::AppCommand,
+    },
+    /// Tier-1 Platform & Tier-2 Per-App `M`-of-`N` multisig governance CLI (direct or air-gapped co-signing)
+    Gov {
+        #[command(subcommand)]
+        action: ops_cli::GovCommand,
     },
     /// Generates an offline superadmin proof-of-possession signature for `hwood init`
     SuperadminSignPop {
@@ -120,6 +143,41 @@ enum Command {
         #[arg(long, default_value_t = 5)]
         nodes: u64,
         #[arg(long, default_value = "./certs")]
+        out_dir: PathBuf,
+    },
+    /// Day-2 offline ceremony: issues a new SPIFFE X.509 certificate (`node_<id>.crt` / `0600` `node_<id>.key`)
+    /// signed by `ca.crt` + air-gapped `offline_root_ca.key` (for adding Elastic Standby Replicas,
+    /// scaling Core Validators via `--join-seed-mesh`, or rotating a node's TLS key)
+    IssueNodeCert {
+        #[arg(long)]
+        platform: String,
+        #[arg(long)]
+        ca_cert_pem: PathBuf,
+        #[arg(long)]
+        ca_key_pem: PathBuf,
+        #[arg(long)]
+        node_id: u64,
+        /// Repeatable DNS hostname or IP SANs (e.g. `--san 10.10.1.99 --san rep102.apps.yourdomain.com`)
+        #[arg(long = "san")]
+        sans: Vec<String>,
+        /// Also generate `0600` `node_<id>_ed25519.key` and `node_<id>_disk.key` if not already present
+        #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)]
+        generate_node_keys: bool,
+        #[arg(long, default_value = "./issued-node-cert")]
+        out_dir: PathBuf,
+    },
+    /// Day-2 offline ceremony: issues a SPIFFE Superadmin/Admin mTLS client certificate
+    /// (`<label>.tls.crt` / `0600` `<label>.tls.key`) signed by `ca.crt` + `offline_root_ca.key`
+    IssueAdminCert {
+        #[arg(long)]
+        platform: String,
+        #[arg(long)]
+        ca_cert_pem: PathBuf,
+        #[arg(long)]
+        ca_key_pem: PathBuf,
+        #[arg(long)]
+        admin_label: String,
+        #[arg(long, default_value = "./issued-admin-cert")]
         out_dir: PathBuf,
     },
     /// Spins up a live local `5+` node Mysticeti-BFT Heartwood cluster until Ctrl+C
@@ -154,11 +212,23 @@ enum Command {
         /// Optional 64-char hex 32-byte ChaCha20-Poly1305 disk DEK if source DB is encrypted at rest
         #[arg(long)]
         disk_key_hex: Option<String>,
-        /// Optional BlobVault encryption secret (defaults to `heartwood-default-dek`)
+        /// Optional path to `0600` 32-byte disk DEK file (`node_<id>_disk.key`)
+        #[arg(long)]
+        disk_key_file: Option<PathBuf>,
+        /// Optional hosted application `app_id` (or shared-vault subdomain `app_id`) to export
+        /// instead of the Platform DB; automatically derives the per-vault `HW_APP_VAULT_SUB_DEK_V1`!
+        #[arg(long)]
+        app_id: Option<String>,
+        /// Validator `node_id` (used to derive per-vault sub-DEK when `--app-id` is encrypted;
+        /// inferred from `node-<id>` / `node_<id>` directory basename if omitted)
+        #[arg(long)]
+        node_id: Option<u64>,
+        /// Optional BlobVault encryption secret when unencrypted (defaults to `heartwood-default-dek`)
         #[arg(long, default_value = "heartwood-default-dek")]
         blob_secret: String,
     },
     /// Creates or cryptographically verifies a `BLAKE3` + `CRC32` chunked Heartwood backup
+    /// (covering both the Platform DB and all hosted primary `apps/<vault_id>/` vaults)
     Backup {
         #[command(subcommand)]
         action: BackupAction,
@@ -178,6 +248,16 @@ enum Command {
         node_key_pem: PathBuf,
         #[arg(long)]
         ed25519_key_file: PathBuf,
+        /// Optional path to `0600` `platform_secret.key` (recommended in production)
+        #[arg(long)]
+        platform_secret_file: Option<PathBuf>,
+        /// Optional explicit local bind IP for awakened Elastic Replica HTTPS & mTLS mesh sockets
+        /// (defaults to loopback for `127.0.0.1`/`localhost`, or `0.0.0.0` on cloud VMs)
+        #[arg(long)]
+        replica_bind_ip: Option<IpAddr>,
+        /// Repeatable trusted reverse-proxy CIDR (`X-Forwarded-For` trusted ONLY from these CIDRs)
+        #[arg(long = "trusted-proxy-cidr")]
+        trusted_proxy_cidrs: Vec<String>,
         #[arg(long, default_value = "./standby-work")]
         work_dir: PathBuf,
     },
@@ -186,6 +266,7 @@ enum Command {
 #[derive(Debug, Subcommand)]
 enum BackupAction {
     /// Exports a zero-lock `2 MiB` chunked `BLAKE3`-merkleized MVCC snapshot + encrypted `BlobVault` chunks
+    /// across both the Platform DB and all hosted primary `apps/<vault_id>/` vaults
     Create {
         #[arg(long)]
         data_dir: PathBuf,
@@ -193,13 +274,48 @@ enum BackupAction {
         out: PathBuf,
         #[arg(long)]
         disk_key_hex: Option<String>,
+        #[arg(long)]
+        disk_key_file: Option<PathBuf>,
+        #[arg(long)]
+        node_id: Option<u64>,
         #[arg(long, default_value = "heartwood-default-dek")]
         blob_secret: String,
     },
     /// Cryptographically verifies `root_blake3`, every `2 MiB` chunk digest, and every `8 KiB` slotted-page CRC32
+    /// across both the Platform DB and every backed-up hosted primary vault
     Verify {
         #[arg(long)]
         backup_dir: PathBuf,
+    },
+    /// Black-swan cold disaster recovery: cryptographically verifies `backup_dir` (Platform DB +
+    /// all hosted `apps/<vault_id>/` vaults + `.chk` blobs) and restores into `out_data_dir`,
+    /// re-encrypting every `.hwd` space, manifest, and `.chk` blob under the target validator's DEK
+    Restore {
+        #[arg(long)]
+        backup_dir: PathBuf,
+        #[arg(long)]
+        out_data_dir: PathBuf,
+        /// Target validator `node_id` (used to derive per-vault `HW_APP_VAULT_SUB_DEK_V1`)
+        #[arg(long)]
+        node_id: Option<u64>,
+        /// Target validator `0600` 32-byte disk DEK file (`node_<id>_disk.key`)
+        #[arg(long)]
+        disk_key_file: Option<PathBuf>,
+        #[arg(long)]
+        disk_key_hex: Option<String>,
+        /// Source validator `node_id` that created the backup (defaults to `--node-id`)
+        #[arg(long)]
+        source_node_id: Option<u64>,
+        /// Source validator `0600` 32-byte disk DEK file if restoring onto a different validator key
+        /// (defaults to `--disk-key-file` / `--disk-key-hex`)
+        #[arg(long)]
+        source_disk_key_file: Option<PathBuf>,
+        #[arg(long)]
+        source_disk_key_hex: Option<String>,
+        #[arg(long, default_value_t = false)]
+        overwrite: bool,
+        #[arg(long, default_value = "heartwood-default-dek")]
+        blob_secret: String,
     },
 }
 
@@ -234,6 +350,8 @@ async fn main() -> Result<()> {
             nosql_event_ttl_days,
             schema_hws,
             providers,
+            peers,
+            standby_node_ids,
             out_dir,
         } => {
             if superadmins < 2 {
@@ -308,46 +426,131 @@ async fn main() -> Result<()> {
             };
 
             let ca = PlatformRootCa::generate(&platform)?;
-            ca.export_cluster_pem_dir(&out_dir, nodes as u64)?;
+            std::fs::write(out_dir.join("ca.crt"), ca.ca_pem())?;
+            // Persist `0600` air-gapped Root CA private key (NEVER copy to validators; keep offline
+            // for Day-2 `hwood issue-node-cert` / `hwood issue-admin-cert` ceremonies!)
+            ca.export_offline_ca_key_0600(out_dir.join("offline_root_ca.key"))?;
             let admin_certs_dir = out_dir.join("superadmin_mtls");
             for sa in &sa_entries {
                 ca.export_admin_client_pem(&admin_certs_dir, &sa.label)?;
             }
 
+            // Generate `0600` cluster-shared `platform_secret.key` (32 CSPRNG bytes)
+            let plat_secret_path = out_dir.join("platform_secret.key");
+            let _ = GovernanceAuthority::load_or_generate_keyfile(&plat_secret_path)?;
+
+            if !peers.is_empty() && peers.len() != nodes {
+                bail!(
+                    "Expected either 0 or exact --nodes ({nodes}) --peer entries, got {}",
+                    peers.len()
+                );
+            }
             if !providers.is_empty() && providers.len() != nodes {
                 bail!(
                     "Expected either 0 or exact --nodes ({nodes}) --provider entries, got {}",
                     providers.len()
                 );
             }
+
+            let mut explicit_peers = std::collections::BTreeMap::new();
+            for raw_peer in &peers {
+                let parts: Vec<&str> = raw_peer.split(',').map(str::trim).collect();
+                if parts.len() != 4 {
+                    bail!(
+                        "Invalid --peer '{raw_peer}' (expected <node_id>,<provider>,<mesh_host:port>,<https_url>)"
+                    );
+                }
+                let nid: u64 = parts[0]
+                    .parse()
+                    .with_context(|| format!("Invalid node_id '{}' in --peer", parts[0]))?;
+                if nid == 0 || nid > nodes as u64 {
+                    bail!("--peer node_id {nid} must be in 1..={nodes}");
+                }
+                if explicit_peers
+                    .insert(
+                        nid,
+                        (
+                            parts[1].to_string(),
+                            parts[2].to_string(),
+                            parts[3].to_string(),
+                        ),
+                    )
+                    .is_some()
+                {
+                    bail!("Duplicate --peer entry for node_id {nid}");
+                }
+            }
+
             const DEFAULT_PROVIDERS: [&str; 8] = [
                 "aws", "gcp", "azure", "hetzner", "oci", "ovh", "vultr", "equinix",
             ];
             let mut members = Vec::with_capacity(nodes);
             for id in 1..=(nodes as u64) {
                 let idx = (id - 1) as usize;
-                let failure_domain = if !providers.is_empty() {
-                    providers[idx].clone()
-                } else if idx < DEFAULT_PROVIDERS.len() {
-                    DEFAULT_PROVIDERS[idx].to_string()
-                } else {
-                    format!("provider-{id}")
-                };
+                let (failure_domain, mesh_addr, http_addr) =
+                    if let Some((prov, m_addr, h_addr)) = explicit_peers.get(&id) {
+                        (prov.clone(), m_addr.clone(), h_addr.clone())
+                    } else {
+                        let fd = if !providers.is_empty() {
+                            providers[idx].clone()
+                        } else if idx < DEFAULT_PROVIDERS.len() {
+                            DEFAULT_PROVIDERS[idx].to_string()
+                        } else {
+                            format!("provider-{id}")
+                        };
+                        (
+                            fd,
+                            format!("heartwood-node-{id}:{mesh_port}"),
+                            format!("https://heartwood-node-{id}:{http_port}"),
+                        )
+                    };
+
+                let mut extra_sans = vec![format!("heartwood-node-{id}")];
+                for candidate in [&mesh_addr, &http_addr] {
+                    if let Some(h) = ops_cli::extract_host_for_san(candidate) {
+                        if !extra_sans.contains(&h) {
+                            extra_sans.push(h);
+                        }
+                    }
+                }
+                ca.export_node_pem(&out_dir, id, &extra_sans)?;
+
                 let key_path = out_dir.join(format!("node_{id}_ed25519.key"));
                 let sign_id =
                     heartwood::NodeSigningIdentity::load_or_generate_keyfile(id, &key_path)?;
                 // Generate isolated per-node ChaCha20-Poly1305 32-byte disk DEK (0600 on Unix)
                 let dek_path = out_dir.join(format!("node_{id}_disk.key"));
-                let dek_auth = GovernanceAuthority::load_or_generate_keyfile(&dek_path)?;
-                let _ = dek_auth;
+                let _ = GovernanceAuthority::load_or_generate_keyfile(&dek_path)?;
                 members.push(heartwood::ClusterPeer {
                     node_id: id,
-                    mesh_addr: format!("heartwood-node-{id}:{mesh_port}"),
-                    http_addr: format!("http://heartwood-node-{id}:{http_port}"),
+                    mesh_addr,
+                    http_addr,
                     ed25519_pubkey: sign_id.public_key_bytes(),
                     failure_domain,
                 });
             }
+
+            let mut standby_roster = Vec::new();
+            for &sid in &standby_node_ids {
+                if sid <= nodes as u64 {
+                    bail!(
+                        "--standby-node-id {sid} must not overlap Core Validator IDs 1..={nodes}"
+                    );
+                }
+                ca.export_node_pem(
+                    &out_dir,
+                    sid,
+                    &[format!("heartwood-standby-{sid}"), "127.0.0.1".to_string()],
+                )?;
+                let sk_path = out_dir.join(format!("node_{sid}_ed25519.key"));
+                let s_ident =
+                    heartwood::NodeSigningIdentity::load_or_generate_keyfile(sid, &sk_path)?;
+                standby_roster.push(serde_json::json!({
+                    "replica_node_id": sid,
+                    "ed25519_pubkey_hex": hex_encode(&s_ident.public_key_bytes()),
+                }));
+            }
+            ops_cli::write_systemd_unit_templates(&out_dir)?;
 
             let mut genesis = ClusterGenesisConfig {
                 platform: platform.clone(),
@@ -397,6 +600,7 @@ async fn main() -> Result<()> {
                 "rollback_threshold": rollback_threshold,
                 "superadmin_count": superadmins,
                 "members": members,
+                "standby_replicas": standby_roster,
             });
             std::fs::write(
                 out_dir.join("cluster_roster.json"),
@@ -414,6 +618,9 @@ async fn main() -> Result<()> {
             );
             Ok(())
         }
+        Command::Serve(args) => ops_cli::run_serve_daemon(args).await,
+        Command::App { action } => ops_cli::run_app_cli(action).await,
+        Command::Gov { action } => ops_cli::run_gov_cli(action).await,
         Command::SuperadminSignPop {
             key_file,
             platform,
@@ -433,6 +640,7 @@ async fn main() -> Result<()> {
         } => {
             let ca = PlatformRootCa::generate(&platform)?;
             ca.export_cluster_pem_dir(&out_dir, nodes)?;
+            ca.export_offline_ca_key_0600(out_dir.join("offline_root_ca.key"))?;
 
             let gov_key_path = out_dir.join("governance_admin.key");
             let gov = heartwood::GovernanceAuthority::load_or_generate_keyfile(&gov_key_path)?;
@@ -471,6 +679,82 @@ async fn main() -> Result<()> {
             );
             Ok(())
         }
+        Command::IssueNodeCert {
+            platform,
+            ca_cert_pem,
+            ca_key_pem,
+            node_id,
+            sans,
+            generate_node_keys,
+            out_dir,
+        } => {
+            std::fs::create_dir_all(&out_dir)?;
+            let ca_crt_str = std::fs::read_to_string(&ca_cert_pem)?;
+            let mut ca_key_str = std::fs::read_to_string(&ca_key_pem)?;
+            let ca_res = PlatformRootCa::from_pem(&platform, &ca_crt_str, &ca_key_str);
+            heartwood_wal::wipe_slice(unsafe { ca_key_str.as_bytes_mut() });
+            let ca = ca_res?;
+
+            let mut extra_sans = vec![format!("heartwood-node-{node_id}")];
+            for s in sans {
+                if let Some(clean) = ops_cli::extract_host_for_san(&s) {
+                    if !extra_sans.contains(&clean) {
+                        extra_sans.push(clean);
+                    }
+                }
+            }
+            ca.export_node_pem(&out_dir, node_id, &extra_sans)?;
+
+            let mut ed25519_pubkey_hex = None;
+            if generate_node_keys {
+                let ed_path = out_dir.join(format!("node_{node_id}_ed25519.key"));
+                let sign_id =
+                    heartwood::NodeSigningIdentity::load_or_generate_keyfile(node_id, &ed_path)?;
+                ed25519_pubkey_hex = Some(hex_encode(&sign_id.public_key_bytes()));
+                let dek_path = out_dir.join(format!("node_{node_id}_disk.key"));
+                let _ = GovernanceAuthority::load_or_generate_keyfile(&dek_path)?;
+            }
+
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "platform": platform,
+                    "node_id": node_id,
+                    "cert_pem": out_dir.join(format!("node_{node_id}.crt")),
+                    "key_pem": out_dir.join(format!("node_{node_id}.key")),
+                    "sans": extra_sans,
+                    "ed25519_pubkey_hex": ed25519_pubkey_hex,
+                }))?
+            );
+            Ok(())
+        }
+        Command::IssueAdminCert {
+            platform,
+            ca_cert_pem,
+            ca_key_pem,
+            admin_label,
+            out_dir,
+        } => {
+            std::fs::create_dir_all(&out_dir)?;
+            let ca_crt_str = std::fs::read_to_string(&ca_cert_pem)?;
+            let mut ca_key_str = std::fs::read_to_string(&ca_key_pem)?;
+            let ca_res = PlatformRootCa::from_pem(&platform, &ca_crt_str, &ca_key_str);
+            heartwood_wal::wipe_slice(unsafe { ca_key_str.as_bytes_mut() });
+            let ca = ca_res?;
+            ca.export_admin_client_pem(&out_dir, &admin_label)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "platform": platform,
+                    "admin_label": admin_label,
+                    "cert_pem": out_dir.join(format!("{admin_label}.tls.crt")),
+                    "key_pem": out_dir.join(format!("{admin_label}.tls.key")),
+                }))?
+            );
+            Ok(())
+        }
         Command::Up {
             nodes,
             base_http_port,
@@ -483,6 +767,9 @@ async fn main() -> Result<()> {
             lsn,
             timestamp_ms,
             disk_key_hex,
+            disk_key_file,
+            app_id,
+            node_id,
             blob_secret,
         } => {
             let target = match (lsn, timestamp_ms) {
@@ -490,8 +777,13 @@ async fn main() -> Result<()> {
                 (None, Some(ts)) => AsOfTarget::HlcTimestamp(ts),
                 _ => bail!("Specify exactly one of --lsn <U64> or --timestamp-ms <U64>"),
             };
-            let dek = parse_optional_hex_32(disk_key_hex.as_deref())?;
-            let db = open_local_heartwood_db(&data_dir, dek, blob_secret.as_bytes())?;
+            let dek = ops_cli::resolve_optional_dek(disk_key_file.as_deref(), disk_key_hex.as_deref())?;
+            let db = match app_id {
+                Some(ref aid) if !aid.trim().is_empty() => {
+                    open_hosted_app_heartwood_db(&data_dir, aid, node_id, dek, blob_secret.as_bytes())?
+                }
+                _ => open_local_heartwood_db(&data_dir, dek, blob_secret.as_bytes())?,
+            };
             let report = db.export_database_as_of_async(target, &out).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
@@ -501,13 +793,54 @@ async fn main() -> Result<()> {
                 data_dir,
                 out,
                 disk_key_hex,
+                disk_key_file,
+                node_id,
                 blob_secret,
             } => {
-                let dek = parse_optional_hex_32(disk_key_hex.as_deref())?;
+                let dek = ops_cli::resolve_optional_dek(
+                    disk_key_file.as_deref(),
+                    disk_key_hex.as_deref(),
+                )?;
                 let db = open_local_heartwood_db(&data_dir, dek, blob_secret.as_bytes())?;
-                create_verified_backup(&db, &data_dir, &out)
+                create_verified_backup(&db, &data_dir, node_id, dek, blob_secret.as_bytes(), &out)
             }
             BackupAction::Verify { backup_dir } => verify_backup_dir(&backup_dir),
+            BackupAction::Restore {
+                backup_dir,
+                out_data_dir,
+                node_id,
+                disk_key_file,
+                disk_key_hex,
+                source_node_id,
+                source_disk_key_file,
+                source_disk_key_hex,
+                overwrite,
+                blob_secret,
+            } => {
+                let target_dek = ops_cli::resolve_optional_dek(
+                    disk_key_file.as_deref(),
+                    disk_key_hex.as_deref(),
+                )?;
+                let source_dek = if source_disk_key_file.is_some() || source_disk_key_hex.is_some()
+                {
+                    ops_cli::resolve_optional_dek(
+                        source_disk_key_file.as_deref(),
+                        source_disk_key_hex.as_deref(),
+                    )?
+                } else {
+                    target_dek
+                };
+                restore_verified_backup(
+                    &backup_dir,
+                    &out_data_dir,
+                    node_id,
+                    target_dek,
+                    source_node_id.or(node_id),
+                    source_dek,
+                    overwrite,
+                    blob_secret.as_bytes(),
+                )
+            }
         },
         Command::StandbyAgent {
             listen,
@@ -516,6 +849,9 @@ async fn main() -> Result<()> {
             node_cert_pem,
             node_key_pem,
             ed25519_key_file,
+            platform_secret_file,
+            replica_bind_ip,
+            trusted_proxy_cidrs,
             work_dir,
         } => {
             let raw_gen = std::fs::read_to_string(&genesis)
@@ -525,6 +861,10 @@ async fn main() -> Result<()> {
             let ca_pem_str = std::fs::read_to_string(&ca_cert_pem)?;
             let cert_pem_str = std::fs::read_to_string(&node_cert_pem)?;
             let key_pem_str = std::fs::read_to_string(&node_key_pem)?;
+            let resolved_platform_secret = match platform_secret_file {
+                Some(ref p) => ops_cli::load_platform_secret_file(p)?,
+                None => gen_cfg.platform.clone(),
+            };
             let core_validators = gen_cfg.members.clone();
             let quorum_size =
                 heartwood_bft::QuorumPolicy::compute(core_validators.len()).quorum_size;
@@ -532,6 +872,7 @@ async fn main() -> Result<()> {
             let gen_arc = std::sync::Arc::new(gen_cfg);
             let peers_arc = std::sync::Arc::new(core_validators.clone());
             let key_file_arc = std::sync::Arc::new(ed25519_key_file);
+            let proxy_cidrs_arc = std::sync::Arc::new(trusted_proxy_cidrs);
 
             let launcher: heartwood::ReplicaLauncherFn = std::sync::Arc::new(move |params| {
                 let g = std::sync::Arc::clone(&gen_arc);
@@ -540,9 +881,14 @@ async fn main() -> Result<()> {
                 let key_s = key_pem_str.clone();
                 let peers_c = std::sync::Arc::clone(&peers_arc);
                 let kf = std::sync::Arc::clone(&key_file_arc);
+                let plat_sec = resolved_platform_secret.clone();
+                let p_cidrs = std::sync::Arc::clone(&proxy_cidrs_arc);
                 Box::pin(async move {
-                    let app = heartwood::HeartwoodApp::from_genesis(&g, false)?
+                    let mut app = heartwood::HeartwoodApp::from_genesis(&g, false)?
                         .node_role(heartwood::NodeRole::ElasticReplica);
+                    if !p_cidrs.is_empty() {
+                        app = app.trusted_proxy_cidrs((*p_cidrs).clone());
+                    }
                     let ident = heartwood_mesh::NodeMtlsIdentity {
                         platform_name: g.platform.clone(),
                         node_id: params.replica_node_id,
@@ -550,23 +896,22 @@ async fn main() -> Result<()> {
                         cert_pem: cert_s,
                         key_pem: key_s,
                     };
-                    let http_port: u16 = params
-                        .replica_https_addr
-                        .rsplit(':')
-                        .next()
-                        .unwrap_or("18440")
-                        .parse()?;
+                    let (http_listen, mesh_listen) = ops_cli::resolve_replica_listen_addrs(
+                        &params.replica_https_addr,
+                        &params.replica_mesh_addr,
+                        replica_bind_ip,
+                    )?;
                     let cfg = NodeRuntimeConfig {
                         node_id: params.replica_node_id,
-                        http_listen: format!("0.0.0.0:{http_port}").parse()?,
-                        mesh_listen: params.replica_mesh_addr.parse()?,
+                        http_listen,
+                        mesh_listen,
                         advertise_http: params.replica_https_addr,
                         advertise_mesh: params.replica_mesh_addr,
                         data_dir: params.data_dir,
                         bootstrap_members: (*peers_c).clone(),
                         join_seed_mesh: None,
                         identity: ident,
-                        platform_secret: g.platform.clone(),
+                        platform_secret: plat_sec,
                         require_signed_blob_urls: g.durability.require_signed_blob_urls,
                         ed25519_key_file: Some((*kf).clone()),
                         governance_admin_pubkey: None,
@@ -594,7 +939,8 @@ async fn main() -> Result<()> {
                 quorum_size,
                 "Heartwood StandbyHostAgent dormant & listening for Q-of-N AutoscaleLeaseCert"
             );
-            tokio::signal::ctrl_c().await?;
+            let sig_name = heartwood::wait_for_shutdown_signal().await?;
+            tracing::info!(signal = sig_name, "Shutting down Heartwood StandbyHostAgent...");
             agent.shutdown().await;
             Ok(())
         }
@@ -1301,19 +1647,12 @@ async fn run_end_to_end_verification(x_nodes: usize) -> Result<()> {
     Ok(())
 }
 
-fn parse_optional_hex_32(hex_opt: Option<&str>) -> Result<Option<[u8; 32]>> {
-    let Some(s) = hex_opt.map(str::trim).filter(|x| !x.is_empty()) else {
-        return Ok(None);
-    };
-    if s.len() != 64 {
-        bail!("--disk-key-hex must be exactly 64 hex characters (32 bytes)");
-    }
-    let mut out = [0u8; 32];
-    for (i, slot) in out.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16)
-            .context("Invalid hex character in --disk-key-hex")?;
-    }
-    Ok(Some(out))
+fn infer_node_id_from_path(data_dir: &std::path::Path) -> Option<u64> {
+    let fname = data_dir.file_name()?.to_string_lossy();
+    let tail = fname
+        .strip_prefix("node-")
+        .or_else(|| fname.strip_prefix("node_"))?;
+    tail.parse::<u64>().ok()
 }
 
 fn open_local_heartwood_db(
@@ -1326,21 +1665,108 @@ fn open_local_heartwood_db(
     } else {
         (data_dir.to_path_buf(), data_dir.to_path_buf())
     };
-    let vault = heartwood_blobs::BlobVault::open_standalone(&blobs_dir, blob_secret)?;
+    let chunks = match dek {
+        Some(ref d) => LocalChunkStore::open_with_node_dek(&blobs_dir, d)?,
+        None => LocalChunkStore::open(&blobs_dir, blob_secret)?,
+    };
+    let vault = BlobVault::new(
+        chunks,
+        std::sync::Arc::new(LocalOnlyChunkMesh::default()),
+        blob_secret,
+        1,
+        false,
+    );
     Ok(HeartwoodDatabase::open_with_vault_and_dek(db_dir, vault, dek)?)
 }
 
-fn create_verified_backup(
-    db: &HeartwoodDatabase,
-    source_dir: &std::path::Path,
-    out_dir: &std::path::Path,
-) -> Result<()> {
-    if out_dir.exists() {
-        std::fs::remove_dir_all(out_dir)?;
-    }
-    let chunks_out = out_dir.join("space_chunks");
-    std::fs::create_dir_all(&chunks_out)?;
+fn open_hosted_app_heartwood_db(
+    node_data_dir: &std::path::Path,
+    app_id: &str,
+    explicit_node_id: Option<u64>,
+    base_dek: Option<[u8; 32]>,
+    blob_secret: &[u8],
+) -> Result<HeartwoodDatabase> {
+    let plat_db = open_local_heartwood_db(node_data_dir, base_dek, blob_secret)?;
+    let requested = app_id.trim().to_ascii_lowercase();
+    let rec = plat_db.get_hosted_app(&requested).with_context(|| {
+        format!(
+            "Hosted application '{requested}' was not found in SPACE_HOSTED_APPS under {}",
+            node_data_dir.display()
+        )
+    })?;
+    let primary_vault_id = rec.effective_vault_id().trim().to_ascii_lowercase();
+    let primary_rec = if primary_vault_id == rec.app_id {
+        rec
+    } else {
+        plat_db
+            .get_hosted_app(&primary_vault_id)
+            .with_context(|| format!("Primary shared vault '{primary_vault_id}' not found"))?
+    };
 
+    let vault_dir = node_data_dir.join("apps").join(&primary_vault_id);
+    if !vault_dir.exists() {
+        bail!(
+            "Hosted app vault directory {} does not exist on disk",
+            vault_dir.display()
+        );
+    }
+
+    let sub_dek = match base_dek {
+        Some(root_dek) => {
+            let nid = explicit_node_id
+                .or_else(|| infer_node_id_from_path(node_data_dir))
+                .context(
+                    "Encrypted hosted vault export requires --node-id <U64> (or data_dir named node-<id>)",
+                )?;
+            Some(derive_hosted_app_sub_dek(
+                root_dek,
+                nid,
+                &primary_vault_id,
+                primary_rec.app_slot_id,
+            ))
+        }
+        None => None,
+    };
+
+    let chunks = match sub_dek {
+        Some(ref sd) => LocalChunkStore::open_with_node_dek(&vault_dir, sd)?,
+        None => LocalChunkStore::open(&vault_dir, blob_secret)?,
+    };
+    let vault = BlobVault::new(
+        chunks,
+        std::sync::Arc::new(LocalOnlyChunkMesh::default()),
+        blob_secret,
+        1,
+        false,
+    );
+    Ok(HeartwoodDatabase::open_with_vault_and_dek(
+        &vault_dir, vault, sub_dek,
+    )?)
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct HostedVaultBackupSummary {
+    app_id: String,
+    app_slot_id: u16,
+    snapshot_lsn: u64,
+    total_chunks: usize,
+    root_blake3_hex: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct MultiVaultBackupSummary {
+    platform_snapshot_lsn: u64,
+    platform_root_blake3_hex: String,
+    hosted_vaults: Vec<HostedVaultBackupSummary>,
+}
+
+fn export_single_vault_backup_tree(
+    db: &HeartwoodDatabase,
+    blob_chunks_candidates: &[PathBuf],
+    vault_out_dir: &std::path::Path,
+) -> Result<(SnapshotChunkManifest, String)> {
+    let chunks_out = vault_out_dir.join("space_chunks");
+    std::fs::create_dir_all(&chunks_out)?;
     let (manifest, snap) = db
         .export_chunked_manifest(None)?
         .context("Database has no committed snapshot to back up")?;
@@ -1353,22 +1779,86 @@ fn create_verified_backup(
         }
     }
 
-    // Copy encrypted content-addressed BlobVault chunks if present
-    for candidate in [
-        source_dir.join("blobs/blob_chunks"),
-        source_dir.join("blob_chunks"),
-    ] {
+    for candidate in blob_chunks_candidates {
         if candidate.exists() {
-            copy_dir_recursive(&candidate, &out_dir.join("blob_chunks"))?;
+            copy_dir_recursive(candidate, &vault_out_dir.join("blob_chunks"))?;
             break;
         }
     }
 
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
-    std::fs::write(out_dir.join("backup_manifest.json"), manifest_bytes)?;
+    std::fs::write(vault_out_dir.join("backup_manifest.json"), manifest_bytes)?;
     let root_hex = blake3::Hash::from_bytes(manifest.root_blake3)
         .to_hex()
         .to_string();
+    Ok((manifest, root_hex))
+}
+
+fn create_verified_backup(
+    db: &HeartwoodDatabase,
+    source_dir: &std::path::Path,
+    explicit_node_id: Option<u64>,
+    base_dek: Option<[u8; 32]>,
+    blob_secret: &[u8],
+    out_dir: &std::path::Path,
+) -> Result<()> {
+    if out_dir.exists() {
+        std::fs::remove_dir_all(out_dir)?;
+    }
+    std::fs::create_dir_all(out_dir)?;
+
+    let (manifest, root_hex) = export_single_vault_backup_tree(
+        db,
+        &[
+            source_dir.join("blobs/blob_chunks"),
+            source_dir.join("blob_chunks"),
+        ],
+        out_dir,
+    )?;
+
+    let mut hosted_summaries = Vec::new();
+    let mut hosted_records = db.list_hosted_apps();
+    hosted_records.sort_by_key(|r| (r.app_slot_id, r.app_id.clone()));
+    for rec in hosted_records {
+        if rec.is_secondary_shared_vault_api() {
+            continue;
+        }
+        let vault_src = source_dir.join("apps").join(&rec.app_id);
+        if !vault_src.exists() {
+            continue;
+        }
+        let app_db = open_hosted_app_heartwood_db(
+            source_dir,
+            &rec.app_id,
+            explicit_node_id,
+            base_dek,
+            blob_secret,
+        )?;
+        let app_out = out_dir.join("apps").join(&rec.app_id);
+        let (app_manifest, app_root_hex) = export_single_vault_backup_tree(
+            &app_db,
+            &[vault_src.join("blob_chunks")],
+            &app_out,
+        )?;
+        hosted_summaries.push(HostedVaultBackupSummary {
+            app_id: rec.app_id,
+            app_slot_id: rec.app_slot_id,
+            snapshot_lsn: app_manifest.snapshot_lsn,
+            total_chunks: app_manifest.total_chunks(),
+            root_blake3_hex: app_root_hex,
+        });
+    }
+
+    let summary = MultiVaultBackupSummary {
+        platform_snapshot_lsn: manifest.snapshot_lsn,
+        platform_root_blake3_hex: root_hex.clone(),
+        hosted_vaults: hosted_summaries,
+    };
+    std::fs::write(
+        out_dir.join("multi_vault_summary.json"),
+        serde_json::to_vec_pretty(&summary)?,
+    )?;
+
     println!(
         "{}",
         serde_json::json!({
@@ -1377,18 +1867,28 @@ fn create_verified_backup(
             "snapshot_hlc_ts": manifest.snapshot_hlc_ts,
             "total_chunks": manifest.total_chunks(),
             "root_blake3_hex": root_hex,
+            "hosted_vaults_backed_up": summary.hosted_vaults.len(),
+            "hosted_vaults": summary.hosted_vaults,
             "backup_dir": out_dir,
         })
     );
     Ok(())
 }
 
-fn verify_backup_dir(backup_dir: &std::path::Path) -> Result<()> {
-    let manifest_bytes = std::fs::read(backup_dir.join("backup_manifest.json"))
-        .context("Missing backup_manifest.json in backup directory")?;
+fn verify_single_vault_backup_tree(vault_backup_dir: &std::path::Path) -> Result<(SnapshotChunkManifest, String)> {
+    let manifest_bytes = std::fs::read(vault_backup_dir.join("backup_manifest.json"))
+        .with_context(|| {
+            format!(
+                "Missing backup_manifest.json in {}",
+                vault_backup_dir.display()
+            )
+        })?;
     let manifest: SnapshotChunkManifest = serde_json::from_slice(&manifest_bytes)?;
     if !manifest.verify_root_digest() {
-        bail!("Backup manifest root_blake3 integrity check FAILED!");
+        bail!(
+            "Backup manifest root_blake3 integrity check FAILED in {}!",
+            vault_backup_dir.display()
+        );
     }
 
     let tmp_verify = tempfile::tempdir()?;
@@ -1397,13 +1897,68 @@ fn verify_backup_dir(backup_dir: &std::path::Path) -> Result<()> {
     for sp in &manifest.spaces {
         for chunk_idx in 0..(sp.chunk_digests.len() as u32) {
             let fname = format!("space_{:06}_chunk_{:04}.bin", sp.space_id, chunk_idx);
-            let raw = std::fs::read(backup_dir.join("space_chunks").join(fname))?;
+            let raw = std::fs::read(vault_backup_dir.join("space_chunks").join(fname))?;
             importer.write_verified_chunk(sp.space_id, chunk_idx, &raw)?;
         }
     }
     let root_hex = blake3::Hash::from_bytes(manifest.root_blake3)
         .to_hex()
         .to_string();
+    Ok((manifest, root_hex))
+}
+
+fn verify_backup_dir(backup_dir: &std::path::Path) -> Result<()> {
+    let (manifest, root_hex) = verify_single_vault_backup_tree(backup_dir)?;
+
+    let mut verified_hosted = Vec::new();
+    let summary_path = backup_dir.join("multi_vault_summary.json");
+    if summary_path.exists() {
+        let summary: MultiVaultBackupSummary =
+            serde_json::from_slice(&std::fs::read(&summary_path)?)?;
+        if summary.platform_root_blake3_hex != root_hex {
+            bail!(
+                "Platform root_blake3 mismatch against multi_vault_summary.json ({} != {})",
+                root_hex,
+                summary.platform_root_blake3_hex
+            );
+        }
+        for hv in &summary.hosted_vaults {
+            let app_dir = backup_dir.join("apps").join(&hv.app_id);
+            let (app_manifest, app_root_hex) = verify_single_vault_backup_tree(&app_dir)?;
+            if app_root_hex != hv.root_blake3_hex {
+                bail!(
+                    "Hosted vault '{}' root_blake3 mismatch ({} != {})",
+                    hv.app_id,
+                    app_root_hex,
+                    hv.root_blake3_hex
+                );
+            }
+            verified_hosted.push(serde_json::json!({
+                "app_id": hv.app_id,
+                "snapshot_lsn": app_manifest.snapshot_lsn,
+                "verified_chunks": app_manifest.total_chunks(),
+                "root_blake3_hex": app_root_hex,
+            }));
+        }
+    } else if backup_dir.join("apps").exists() {
+        let mut entries: Vec<_> = std::fs::read_dir(backup_dir.join("apps"))?
+            .filter_map(Result::ok)
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            if entry.file_type()?.is_dir() {
+                let aid = entry.file_name().to_string_lossy().to_string();
+                let (app_manifest, app_root_hex) = verify_single_vault_backup_tree(&entry.path())?;
+                verified_hosted.push(serde_json::json!({
+                    "app_id": aid,
+                    "snapshot_lsn": app_manifest.snapshot_lsn,
+                    "verified_chunks": app_manifest.total_chunks(),
+                    "root_blake3_hex": app_root_hex,
+                }));
+            }
+        }
+    }
+
     println!(
         "{}",
         serde_json::json!({
@@ -1411,6 +1966,198 @@ fn verify_backup_dir(backup_dir: &std::path::Path) -> Result<()> {
             "snapshot_lsn": manifest.snapshot_lsn,
             "verified_chunks": manifest.total_chunks(),
             "root_blake3_hex": root_hex,
+            "verified_hosted_vaults": verified_hosted.len(),
+            "hosted_vaults": verified_hosted,
+        })
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restore_single_vault_tree(
+    vault_backup_dir: &std::path::Path,
+    target_db_dir: &std::path::Path,
+    target_blobs_root: &std::path::Path,
+    target_dek: Option<[u8; 32]>,
+    source_dek: Option<[u8; 32]>,
+    blob_secret: &[u8],
+) -> Result<(SnapshotChunkManifest, String, usize)> {
+    let (manifest, root_hex) = verify_single_vault_backup_tree(vault_backup_dir)?;
+    std::fs::create_dir_all(target_db_dir)?;
+    std::fs::create_dir_all(target_blobs_root)?;
+
+    let bkp_blob_chunks = vault_backup_dir.join("blob_chunks");
+    if bkp_blob_chunks.exists() {
+        copy_dir_recursive(&bkp_blob_chunks, &target_blobs_root.join("blob_chunks"))?;
+    }
+
+    let (chunk_store, resealed_chk_count) = match (source_dek, target_dek) {
+        (Some(src_d), Some(tgt_d)) => {
+            let cs = LocalChunkStore::open_with_node_dek(target_blobs_root, &src_d)?;
+            let count = cs.rotate_node_dek(&tgt_d)?;
+            (cs, count)
+        }
+        (None, Some(tgt_d)) => {
+            let cs = LocalChunkStore::open(target_blobs_root, blob_secret)?;
+            let count = cs.rotate_node_dek(&tgt_d)?;
+            (cs, count)
+        }
+        _ => (LocalChunkStore::open(target_blobs_root, blob_secret)?, 0),
+    };
+
+    let vault = BlobVault::new(
+        chunk_store,
+        std::sync::Arc::new(LocalOnlyChunkMesh::default()),
+        blob_secret,
+        1,
+        false,
+    );
+    let restored_db = HeartwoodDatabase::open_with_vault_and_dek(target_db_dir, vault, target_dek)?;
+    let mut importer = restored_db.begin_chunked_import(manifest.clone())?;
+    for sp in &manifest.spaces {
+        for chunk_idx in 0..(sp.chunk_digests.len() as u32) {
+            let fname = format!("space_{:06}_chunk_{:04}.bin", sp.space_id, chunk_idx);
+            let raw = std::fs::read(vault_backup_dir.join("space_chunks").join(fname))?;
+            importer.write_verified_chunk(sp.space_id, chunk_idx, &raw)?;
+        }
+    }
+    restored_db.finalize_chunked_import(importer)?;
+    restored_db.storage().checkpoint()?;
+    Ok((manifest, root_hex, resealed_chk_count))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restore_verified_backup(
+    backup_dir: &std::path::Path,
+    out_data_dir: &std::path::Path,
+    explicit_target_node_id: Option<u64>,
+    target_dek: Option<[u8; 32]>,
+    explicit_source_node_id: Option<u64>,
+    source_dek: Option<[u8; 32]>,
+    overwrite: bool,
+    blob_secret: &[u8],
+) -> Result<()> {
+    if out_data_dir.exists() {
+        let has_entries = std::fs::read_dir(out_data_dir)?.next().is_some();
+        if has_entries {
+            if !overwrite {
+                bail!(
+                    "Target restore directory {} already exists and is non-empty (pass --overwrite to replace)",
+                    out_data_dir.display()
+                );
+            }
+            std::fs::remove_dir_all(out_data_dir)?;
+        }
+    }
+
+    // Pre-flight cryptographic verification of Platform + ALL hosted vault manifests BEFORE writing!
+    let (_, preflight_plat_hex) = verify_single_vault_backup_tree(backup_dir)?;
+    let summary_path = backup_dir.join("multi_vault_summary.json");
+    let summary_opt: Option<MultiVaultBackupSummary> = if summary_path.exists() {
+        let s: MultiVaultBackupSummary = serde_json::from_slice(&std::fs::read(&summary_path)?)?;
+        if s.platform_root_blake3_hex != preflight_plat_hex {
+            bail!(
+                "Platform root_blake3 mismatch against multi_vault_summary.json ({} != {})",
+                preflight_plat_hex,
+                s.platform_root_blake3_hex
+            );
+        }
+        for hv in &s.hosted_vaults {
+            let (_, hv_hex) =
+                verify_single_vault_backup_tree(&backup_dir.join("apps").join(&hv.app_id))?;
+            if hv_hex != hv.root_blake3_hex {
+                bail!(
+                    "Hosted vault '{}' root_blake3 mismatch ({} != {})",
+                    hv.app_id,
+                    hv_hex,
+                    hv.root_blake3_hex
+                );
+            }
+        }
+        Some(s)
+    } else {
+        None
+    };
+
+    std::fs::create_dir_all(out_data_dir)?;
+    let (plat_manifest, plat_root_hex, mut total_resealed_chks) = restore_single_vault_tree(
+        backup_dir,
+        &out_data_dir.join("db"),
+        &out_data_dir.join("blobs"),
+        target_dek,
+        source_dek,
+        blob_secret,
+    )?;
+
+    let plat_db = open_local_heartwood_db(out_data_dir, target_dek, blob_secret)?;
+    let target_nid_opt = explicit_target_node_id.or_else(|| infer_node_id_from_path(out_data_dir));
+    let source_nid_opt = explicit_source_node_id.or(target_nid_opt);
+
+    let mut hosted_targets: Vec<(String, u16)> = Vec::new();
+    if let Some(ref s) = summary_opt {
+        for hv in &s.hosted_vaults {
+            hosted_targets.push((hv.app_id.clone(), hv.app_slot_id));
+        }
+    } else if backup_dir.join("apps").exists() {
+        for rec in plat_db.list_hosted_apps() {
+            if !rec.is_secondary_shared_vault_api()
+                && backup_dir.join("apps").join(&rec.app_id).exists()
+            {
+                hosted_targets.push((rec.app_id, rec.app_slot_id));
+            }
+        }
+    }
+
+    let mut restored_hosted = Vec::new();
+    for (app_id, app_slot_id) in hosted_targets {
+        let tgt_sub_dek = match target_dek {
+            Some(td) => {
+                let nid = target_nid_opt.context(
+                    "Encrypted multi-vault restore requires --node-id <U64> (or out_data_dir named node-<id>)",
+                )?;
+                Some(derive_hosted_app_sub_dek(td, nid, &app_id, app_slot_id))
+            }
+            None => None,
+        };
+        let src_sub_dek = match source_dek {
+            Some(sd) => {
+                let snid = source_nid_opt.context(
+                    "Encrypted multi-vault restore requires --source-node-id or --node-id",
+                )?;
+                Some(derive_hosted_app_sub_dek(sd, snid, &app_id, app_slot_id))
+            }
+            None => None,
+        };
+        let app_bkp_dir = backup_dir.join("apps").join(&app_id);
+        let app_dst_dir = out_data_dir.join("apps").join(&app_id);
+        let (app_manifest, app_root_hex, app_chks) = restore_single_vault_tree(
+            &app_bkp_dir,
+            &app_dst_dir,
+            &app_dst_dir,
+            tgt_sub_dek,
+            src_sub_dek,
+            blob_secret,
+        )?;
+        total_resealed_chks += app_chks;
+        restored_hosted.push(serde_json::json!({
+            "app_id": app_id,
+            "app_slot_id": app_slot_id,
+            "snapshot_lsn": app_manifest.snapshot_lsn,
+            "root_blake3_hex": app_root_hex,
+            "resealed_blob_chunks": app_chks,
+        }));
+    }
+
+    println!(
+        "{}",
+        serde_json::json!({
+            "restored": true,
+            "out_data_dir": out_data_dir,
+            "snapshot_lsn": plat_manifest.snapshot_lsn,
+            "root_blake3_hex": plat_root_hex,
+            "restored_hosted_vaults": restored_hosted.len(),
+            "hosted_vaults": restored_hosted,
+            "verified_and_resealed_blob_chunks": total_resealed_chks,
         })
     );
     Ok(())

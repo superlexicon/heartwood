@@ -491,6 +491,11 @@ pub struct PersistedHostedAppRecord {
     pub domains: Vec<String>,
     pub hws_source: String,
     pub schema_epoch: u64,
+    /// When `Some(primary_app_id)`, this subdomain API shares `primary_app_id`'s `HeartwoodDatabase`,
+    /// `BlobVault`, and `M`-of-`N` Superadmin governance while maintaining isolated `.hws` endpoints,
+    /// `max_rps_quota`, `allowed_cors_origins`, and zero-downtime hot schema/static-bundle upgrades.
+    #[serde(default)]
+    pub shared_vault_id: Option<String>,
     /// When `true`, Platform Superadmins can manage quotas, suspension, or retirement,
     /// but can NEVER replace the app's `M_app`-of-`N_app` Superadmin keys.
     pub sovereign_governance: bool,
@@ -506,6 +511,21 @@ pub struct PersistedHostedAppRecord {
     pub static_web_bundle: Option<StaticWebBundleManifest>,
     pub created_at_lsn: u64,
     pub updated_at_lsn: u64,
+}
+
+impl PersistedHostedAppRecord {
+    pub fn effective_vault_id(&self) -> &str {
+        self.shared_vault_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.app_id)
+    }
+
+    pub fn is_secondary_shared_vault_api(&self) -> bool {
+        self.shared_vault_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case(&self.app_id))
+    }
 }
 
 /// Deterministic command replicated through Mysticeti-BFT waves and applied sequentially.

@@ -1280,6 +1280,7 @@ async fn five_node_all_or_nothing_sideapp_lockdown_three_service_access_modes_an
     let mut deploy_pay = DeployHostedAppCert {
         platform: SVC_TEST_PLATFORM.into(),
         app_id: "fintech_pay".into(),
+        shared_vault_id: None,
         display_name: "FinTech Pay".into(),
         domains: vec!["pay.apps.localhost".into()],
         hws_source: FINTECH_SERVICE_HWS.into(),
@@ -1319,6 +1320,7 @@ async fn five_node_all_or_nothing_sideapp_lockdown_three_service_access_modes_an
     let mut deploy_clinic = DeployHostedAppCert {
         platform: SVC_TEST_PLATFORM.into(),
         app_id: "med_clinic".into(),
+        shared_vault_id: None,
         display_name: "Med Clinic".into(),
         domains: vec!["clinic.custom.test".into()],
         hws_source: SIBLING_CLINIC_HWS.into(),
@@ -1875,11 +1877,16 @@ async fn five_node_all_or_nothing_sideapp_lockdown_three_service_access_modes_an
         SideAppSdkError::ApiRejected { status: 401, .. }
     ));
 
-    let receipt_bytes = b"%PDF-1.7-HEARTWOOD-SETTLEMENT-RECEIPT-800-SGD";
+    let mut receipt_bytes = b"%PDF-1.7-HEARTWOOD-SETTLEMENT-RECEIPT-800-SGD\n".to_vec();
+    receipt_bytes.extend((0..2_350_000usize).map(|i| ((i * 31 + 17) & 0xFF) as u8));
     let receipt_blob = svc_client
-        .upload_blob("application/pdf", receipt_bytes)
+        .upload_blob("application/pdf", &receipt_bytes)
         .await
         .unwrap();
+    assert!(
+        receipt_blob.chunk_hashes.len() >= 2,
+        "2.35 MiB settlement PDF MUST span >= 2 encrypted chunks"
+    );
     let credit_resp = svc_client
         .call_endpoint_json(
             Method::POST,
@@ -1996,7 +2003,9 @@ async fn five_node_all_or_nothing_sideapp_lockdown_three_service_access_modes_an
         "P2C MUST steer BI query_only analytical reads onto 5%-load Elastic Replica 101 (got {queries_served_by_rep101}/16)!"
     );
 
-    // Verify both SDK `download_blob` AND direct Elastic Replica `101` signed PFS download (plus forged-Bearer rejection!)
+    // Verify both SDK `download_blob` (streaming >2.35 MiB across multiple <= 2 MiB HTTP `206 Range` chunks!),
+    // Browser WASM / node-hostname `.with_app_id("fintech_pay")` P2C routing across `5 + 1` nodes,
+    // AND direct Elastic Replica `101` signed PFS download (plus forged-Bearer rejection!)
     assert_eq!(
         svc_client
             .download_blob(&receipt_blob.blob_id)
@@ -2004,6 +2013,45 @@ async fn five_node_all_or_nothing_sideapp_lockdown_three_service_access_modes_an
             .unwrap(),
         receipt_bytes
     );
+
+    // Connect a second `bi-reader` client using `.with_app_id("fintech_pay")` directly against
+    // the node wildcard URLs (`https://localhost:<port>`) with ZERO `virtual_host_domain` or DNS overrides!
+    let app_id_bi_client = HeartwoodServiceClient::connect(
+        ServiceClientConfig::new(SVC_TEST_PLATFORM, https_urls.clone(), roster_hex.clone())
+            .with_ca_pem(mock_acme.ca_pem.clone())
+            .with_app_id("fintech_pay"),
+        ServiceIdentity::from_seeds("bi-reader", [0xA1u8; 32], None),
+    )
+    .await
+    .unwrap();
+    let mut app_id_rep101_hits = 0usize;
+    for _ in 0..12 {
+        let q = app_id_bi_client
+            .sql_query_with_limit(
+                "SELECT id, balance FROM wallet WHERE id = $1",
+                serde_json::json!([wallet_id.to_string()]),
+                false,
+                Some(1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(q.rows.len(), 1);
+        assert!(!q.truncated);
+        assert_eq!(q.rows[0]["balance"].as_i64(), Some(2_000));
+        if q.served_by_node == 101 {
+            app_id_rep101_hits += 1;
+        }
+    }
+    assert_eq!(
+        app_id_bi_client.active_endpoints().len(),
+        6,
+        "with_app_id P2C client MUST track all 5 Core Validators + 1 Elastic Replica as 6 distinct endpoints!"
+    );
+    assert!(
+        app_id_rep101_hits >= 3,
+        "with_app_id P2C client MUST steer analytical reads onto Elastic Replica 101 (got {app_id_rep101_hits}/12)!"
+    );
+
     let dl_bytes = cross_check_blob_on_replica(
         &raw_http,
         &expected_rep101_vhost,

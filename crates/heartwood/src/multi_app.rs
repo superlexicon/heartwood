@@ -23,11 +23,12 @@ use heartwood_bft::{
     app_scoped_platform_id, verify_deploy_hosted_app_cert, verify_hosted_app_lifecycle_cert,
     verify_publish_hosted_app_static_bundle_cert, verify_upgrade_hosted_app_schema_cert,
 };
-use heartwood_blobs::{BlobVault, blob_router};
+use heartwood_blobs::{BlobVault, LocalChunkStore, ScopedPeerChunkMesh, blob_router};
 use heartwood_btree::BlobManifestRef;
 use heartwood_gateway::CapabilityTokenAuthority;
+use heartwood_mesh::TonicMtlsMesh;
 use heartwood_schema::{HwsCompiledSchema, HwsError, compile_schema_ast, parse_hws};
-use heartwood_sql::SqlParams;
+use heartwood_sql::{SqlParams, Statement, parse_sql};
 use heartwood_storage::{
     CmdOutcome, CmdPayload, DEFAULT_ONLINE_ROLLBACK_MAX_EVENTS, HeartwoodDatabase,
     HeartwoodDbError, HostedAppVaultBridge, HostedVaultSnapshotMeta, PersistedHostedAppRecord,
@@ -35,6 +36,7 @@ use heartwood_storage::{
     StaticAssetEntry, StaticWebBundleManifest, StorageSnapshot, VIRTUAL_SPACE_LOCAL_MASK,
     VIRTUAL_SPACE_SLOT_SHIFT,
 };
+use heartwood_wal::wipe_slice;
 use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
 use tokio::sync::Notify;
@@ -69,16 +71,25 @@ fn current_unix_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// Deterministically derives the per-app isolated `ChaCha20-Poly1305` vault Data Encryption Key
+/// (`HW_APP_VAULT_SUB_DEK_V1:<node_id>:<app_slot_id>:<app_id>`) from the validator's root disk DEK.
+pub fn derive_hosted_app_sub_dek(
+    base_node_dek: [u8; 32],
+    node_id: u64,
+    app_id: &str,
+    app_slot_id: u16,
+) -> [u8; 32] {
+    let context = format!("HW_APP_VAULT_SUB_DEK_V1:{node_id}:{app_slot_id}:{app_id}");
+    blake3::derive_key(&context, &base_node_dek)
+}
+
 fn derive_app_vault_sub_dek(
     base_node_dek: Option<[u8; 32]>,
     node_id: u64,
     app_id: &str,
     app_slot_id: u16,
 ) -> Option<[u8; 32]> {
-    base_node_dek.map(|dek| {
-        let context = format!("HW_APP_VAULT_SUB_DEK_V1:{node_id}:{app_slot_id}:{app_id}");
-        blake3::derive_key(&context, &dek)
-    })
+    base_node_dek.map(|dek| derive_hosted_app_sub_dek(dek, node_id, app_id, app_slot_id))
 }
 
 fn normalize_domain_list(raw: &[String]) -> Result<Vec<String>, String> {
@@ -143,8 +154,10 @@ fn path_has_file_extension(norm_path: &str) -> bool {
 pub struct HostedAppInstance {
     pub app_id: String,
     pub app_slot_id: u16,
+    pub is_secondary_shared_vault: bool,
     pub vault_dir: PathBuf,
     pub db: HeartwoodDatabase,
+    pub compiled: RwLock<Arc<HwsCompiledSchema>>,
     pub record: RwLock<PersistedHostedAppRecord>,
     pub live_policy: Arc<RwLock<Option<RollbackMultisigPolicy>>>,
     pub allow_key_reset: Arc<AtomicBool>,
@@ -213,11 +226,12 @@ pub struct MultiAppPlatformManager {
     platform_name: String,
     node_id: u64,
     apps_root_dir: PathBuf,
-    base_node_dek: Option<[u8; 32]>,
+    base_node_dek: Arc<RwLock<Option<[u8; 32]>>>,
     platform_secret: Vec<u8>,
     require_authenticated_blob_uploads: bool,
     platform_db: HeartwoodDatabase,
     bft: Arc<MysticetiNode>,
+    mesh: Arc<TonicMtlsMesh>,
     base_ctx: AppContext,
     base_blobs: BlobVault,
     cap_authority: CapabilityTokenAuthority,
@@ -243,6 +257,7 @@ impl MultiAppPlatformManager {
         require_authenticated_blob_uploads: bool,
         platform_db: HeartwoodDatabase,
         bft: Arc<MysticetiNode>,
+        mesh: Arc<TonicMtlsMesh>,
         base_ctx: AppContext,
         base_blobs: BlobVault,
         cap_authority: CapabilityTokenAuthority,
@@ -258,11 +273,12 @@ impl MultiAppPlatformManager {
             platform_name,
             node_id,
             apps_root_dir,
-            base_node_dek,
+            base_node_dek: Arc::new(RwLock::new(base_node_dek)),
             platform_secret,
             require_authenticated_blob_uploads,
             platform_db: platform_db.clone(),
             bft,
+            mesh,
             base_ctx,
             base_blobs,
             cap_authority,
@@ -278,8 +294,11 @@ impl MultiAppPlatformManager {
             )),
         });
 
-        // Restore any already-persisted hosted applications from `SPACE_HOSTED_APPS` on node restart!
-        for rec in platform_db.list_hosted_apps() {
+        // Restore any already-persisted hosted applications from `SPACE_HOSTED_APPS` on node restart,
+        // initializing primary database vaults before any secondary `shared_vault_id` subdomain APIs!
+        let mut persisted_apps = platform_db.list_hosted_apps();
+        persisted_apps.sort_by_key(|r| (r.is_secondary_shared_vault_api(), r.app_slot_id));
+        for rec in persisted_apps {
             let inst = mgr.open_or_build_instance(rec, false, 0, false)?;
             mgr.register_instance(inst);
         }
@@ -330,7 +349,13 @@ impl MultiAppPlatformManager {
     }
 
     /// Resolves an incoming HTTP/1.1 or HTTP/2 request to a virtual-hosted `HostedAppInstance`
-    /// in $O(1)$ via `Host` / `:authority` header (with `x-hw-app-id` allowed on `localhost`/IP).
+    /// in $O(1)$ via:
+    /// 1. `Host` / `:authority` domain match (`pay.apps.yourdomain.com`, `clinic.custom.test`), OR
+    /// 2. Explicit `x-hw-app-id: <app_id>` header when connecting directly to a validator's
+    ///    individual `:443` node hostname (`node1.apps.yourdomain.com`, `rep101.apps.yourdomain.com`,
+    ///    `localhost`, or raw IP) for Browser WASM & Native `:443` P2C load balancing!
+    ///    (Note: `envelope_encryption_middleware` already enforces `SNI == Host` and seals `app_id`
+    ///    into `SessionTicketPayload.app_scope`, blocking cross-app ticket replay with `401`.)
     pub fn resolve_hosted_app(
         &self,
         headers: &HeaderMap,
@@ -347,23 +372,13 @@ impl MultiAppPlatformManager {
                 }
             }
         }
-        let is_local_or_ip = match &host_opt {
-            None => true,
-            Some(h) => {
-                h == "localhost"
-                    || h.parse::<std::net::IpAddr>().is_ok()
-                    || (h.starts_with('[') && h.ends_with(']'))
-            }
-        };
-        if is_local_or_ip {
-            if let Some(hdr_id) = headers
-                .get(HDR_APP_ID)
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-            {
-                return self.apps_by_id.get(&hdr_id).map(|e| Arc::clone(e.value()));
-            }
+        if let Some(hdr_id) = headers
+            .get(HDR_APP_ID)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        {
+            return self.apps_by_id.get(&hdr_id).map(|e| Arc::clone(e.value()));
         }
         None
     }
@@ -402,6 +417,23 @@ impl MultiAppPlatformManager {
         *self.wildcard_domains.write() = wilds;
     }
 
+    fn sibling_schemas_for_vault(
+        &self,
+        vault_slot_id: u16,
+        exclude_app_id: Option<&str>,
+    ) -> Vec<(String, Arc<HwsCompiledSchema>)> {
+        let mut out = Vec::new();
+        for entry in self.apps_by_id.iter() {
+            let inst = entry.value();
+            if inst.app_slot_id == vault_slot_id
+                && exclude_app_id.is_none_or(|ex| !inst.app_id.eq_ignore_ascii_case(ex))
+            {
+                out.push((inst.app_id.clone(), Arc::clone(&inst.compiled.read())));
+            }
+        }
+        out
+    }
+
     fn open_or_build_instance(
         self: &Arc<Self>,
         rec: PersistedHostedAppRecord,
@@ -410,16 +442,153 @@ impl MultiAppPlatformManager {
         sync_wal: bool,
     ) -> anyhow::Result<Arc<HostedAppInstance>> {
         let compiled = Arc::new(compile_hws(&rec.hws_source)?);
+
+        if rec.is_secondary_shared_vault_api() {
+            let primary_id = rec.effective_vault_id().trim().to_ascii_lowercase();
+            let primary_inst = self.get_app_instance(&primary_id).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Primary shared vault '{primary_id}' is not mounted for secondary API '{}'",
+                    rec.app_id
+                )
+            })?;
+            if primary_inst.is_secondary_shared_vault {
+                anyhow::bail!(
+                    "shared_vault_id '{primary_id}' cannot reference another secondary API; point directly to the primary vault"
+                );
+            }
+            let siblings =
+                self.sibling_schemas_for_vault(primary_inst.app_slot_id, Some(&rec.app_id));
+            let additive_alters =
+                validate_shared_vault_hws_compatibility(&primary_inst.db, &siblings, &compiled)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+
+            let app_db = primary_inst.db.clone();
+            if apply_initial_ddl {
+                let mut cmds = Vec::new();
+                if !compiled.ddl_sql.trim().is_empty() {
+                    cmds.push(StateMachineCmd {
+                        idempotency_key: format!("app:{}:shared_init_ddl:epoch_1", rec.app_id),
+                        payload: CmdPayload::SqlMutation {
+                            sql: compiled.ddl_sql.clone(),
+                            params: SqlParams::new(),
+                            base_read_lsn: None,
+                        },
+                    });
+                }
+                for (idx, alter_sql) in additive_alters.into_iter().enumerate() {
+                    cmds.push(StateMachineCmd {
+                        idempotency_key: format!(
+                            "app:{}:shared_init_alter:{idx}:epoch_1",
+                            rec.app_id
+                        ),
+                        payload: CmdPayload::SqlMutation {
+                            sql: alter_sql,
+                            params: SqlParams::new(),
+                            base_read_lsn: None,
+                        },
+                    });
+                }
+                if !cmds.is_empty() {
+                    let next_lsn = app_db.applied_lsn() + 1;
+                    let outcomes = app_db.apply_committed_batch_with_sync_for_app(
+                        Some(&rec.app_id),
+                        next_lsn,
+                        wave_hlc_ts,
+                        &cmds,
+                        sync_wal,
+                    )?;
+                    for out in outcomes {
+                        if let CmdOutcome::Rejected { message, .. } = out {
+                            anyhow::bail!("Shared-vault DDL rejected: {message}");
+                        }
+                    }
+                }
+            }
+
+            let live_policy = Arc::clone(&primary_inst.live_policy);
+            let allow_key_reset = Arc::clone(&primary_inst.allow_key_reset);
+            let require_encrypted_payloads =
+                Arc::new(AtomicBool::new(rec.require_encrypted_payloads));
+            let app_sec_state = HttpSecurityState::new_with_edge_shield(
+                rec.allowed_cors_origins.clone(),
+                rec.max_rps_quota,
+                &self.platform_secret,
+                Vec::new(),
+                14,
+            );
+            let app_hws_rt = HwsRuntime::new_for_hosted_app(
+                rec.app_id.clone(),
+                Arc::clone(&compiled),
+                app_db.clone(),
+                Arc::clone(&self.bft),
+                BTreeMap::new(),
+                Arc::clone(&live_policy),
+                Arc::clone(&allow_key_reset),
+            );
+            let init_burst = rec.max_rps_quota.unwrap_or(1_000).max(1) as f64;
+            let inst = Arc::new(HostedAppInstance {
+                app_id: rec.app_id.clone(),
+                app_slot_id: primary_inst.app_slot_id,
+                is_secondary_shared_vault: true,
+                vault_dir: primary_inst.vault_dir.clone(),
+                db: app_db,
+                compiled: RwLock::new(Arc::clone(&compiled)),
+                record: RwLock::new(rec),
+                live_policy,
+                allow_key_reset,
+                require_encrypted_payloads,
+                sec_state: app_sec_state,
+                hws_rt: RwLock::new(Arc::clone(&app_hws_rt)),
+                router: RwLock::new(Router::new()),
+                rps_bucket: Mutex::new((init_burst, Instant::now())),
+            });
+            let built_router = self.build_router_for_instance(&inst, &compiled, &app_hws_rt);
+            *inst.router.write() = built_router;
+            return Ok(inst);
+        }
+
         let vault_dir = self.apps_root_dir.join(&rec.app_id);
         std::fs::create_dir_all(&vault_dir)?;
 
-        let sub_dek =
-            derive_app_vault_sub_dek(self.base_node_dek, self.node_id, &rec.app_id, rec.app_slot_id);
-        let app_db = HeartwoodDatabase::open_with_vault_and_dek(
-            &vault_dir,
-            self.base_blobs.clone(),
-            sub_dek,
-        )?;
+        let cur_base_dek = *self.base_node_dek.read();
+        let mut sub_dek =
+            derive_app_vault_sub_dek(cur_base_dek, self.node_id, &rec.app_id, rec.app_slot_id);
+
+        // Per-vault physically isolated `LocalChunkStore` (`data/apps/<app_id>/blob_chunks/`) + `BlobVault`
+        // preventing cross-app `/blobs` BOLA and guaranteeing 100% `.chk` zero-wipe on retirement!
+        let vault_chunk_store = match sub_dek {
+            Some(ref d) => LocalChunkStore::open_with_node_dek(&vault_dir, d)?,
+            None => {
+                let mut dev_seed = Vec::with_capacity(self.platform_secret.len() + 32);
+                dev_seed.extend_from_slice(&self.platform_secret);
+                dev_seed.extend_from_slice(&self.node_id.to_le_bytes());
+                dev_seed.extend_from_slice(&rec.app_slot_id.to_le_bytes());
+                let mut dev_dek =
+                    blake3::derive_key("HW_APP_VAULT_DEV_BLOB_DEK_V1", &dev_seed);
+                let cs = LocalChunkStore::open_with_node_dek(&vault_dir, &dev_dek)?;
+                wipe_slice(&mut dev_dek);
+                cs
+            }
+        };
+        self.mesh
+            .register_scoped_chunk_store(rec.app_slot_id, vault_chunk_store.clone());
+        let scoped_mesh = Arc::new(ScopedPeerChunkMesh {
+            slot_id: rec.app_slot_id,
+            inner: Arc::clone(self.base_blobs.peer_mesh()),
+        });
+        let vault_blobs = BlobVault::new(
+            vault_chunk_store,
+            scoped_mesh,
+            &self.platform_secret,
+            self.base_blobs.replication_factor(),
+            self.base_blobs.require_signed_reads(),
+        )
+        .with_max_blob_size(self.base_blobs.max_blob_size_bytes());
+
+        let app_db = HeartwoodDatabase::open_with_vault_and_dek(&vault_dir, vault_blobs, sub_dek)?;
+        if let Some(ref mut d) = sub_dek {
+            wipe_slice(d);
+        }
         let max_rb_events = if rec.online_rollback_max_events == 0 {
             DEFAULT_ONLINE_ROLLBACK_MAX_EVENTS
         } else {
@@ -514,8 +683,10 @@ impl MultiAppPlatformManager {
         let inst = Arc::new(HostedAppInstance {
             app_id: rec.app_id.clone(),
             app_slot_id: rec.app_slot_id,
+            is_secondary_shared_vault: false,
             vault_dir,
             db: app_db.clone(),
+            compiled: RwLock::new(Arc::clone(&compiled)),
             record: RwLock::new(rec),
             live_policy: Arc::clone(&live_policy),
             allow_key_reset: Arc::clone(&allow_key_reset),
@@ -540,8 +711,9 @@ impl MultiAppPlatformManager {
         let app_ctx = self
             .base_ctx
             .for_hosted_app(inst.app_id.clone(), inst.db.clone());
+        let vault_blobs = inst.db.blob_vault().clone();
         let app_blobs = if self.require_authenticated_blob_uploads {
-            self.base_blobs
+            vault_blobs
                 .clone()
                 .with_upload_authenticator(Arc::new(HeartwoodBlobUploadAuthenticator {
                     db: inst.db.clone(),
@@ -550,7 +722,7 @@ impl MultiAppPlatformManager {
                     allow_legacy_hmac_sideapp_tokens: false,
                 }))
         } else {
-            self.base_blobs.clone()
+            vault_blobs.clone()
         };
 
         let app_id_hz = inst.app_id.clone();
@@ -593,7 +765,7 @@ impl MultiAppPlatformManager {
             .layer(DefaultBodyLimit::max(1024 * 1024));
 
         let inst_fallback = Arc::clone(inst);
-        let blobs_fallback = self.base_blobs.clone();
+        let blobs_fallback = vault_blobs;
 
         Router::new()
             .route(
@@ -681,10 +853,13 @@ impl MultiAppPlatformManager {
                             .as_ref()
                             .map(|r| r.slot_bundle_epoch(&slot_id))
                             .unwrap_or(0);
+                        let eff_vault_id = rec.effective_vault_id().to_string();
                         (
                             StatusCode::OK,
                             Json(serde_json::json!({
                                 "app_id": rec.app_id,
+                                "shared_vault_id": rec.shared_vault_id,
+                                "effective_vault_id": eff_vault_id,
                                 "display_name": rec.display_name,
                                 "domains": rec.domains,
                                 "app_lsn": inst.db.applied_lsn(),
@@ -897,9 +1072,12 @@ impl MultiAppPlatformManager {
                                 .platform_db
                                 .latest_tls_bundle_for_slot(&format!("app:{}", rec.app_id))
                                 .map(|b| b.bundle_epoch);
+                            let eff_vault_id = rec.effective_vault_id().to_string();
                             list.push(serde_json::json!({
                                 "app_id": rec.app_id,
                                 "app_slot_id": rec.app_slot_id,
+                                "shared_vault_id": rec.shared_vault_id,
+                                "effective_vault_id": eff_vault_id,
                                 "display_name": rec.display_name,
                                 "domains": rec.domains,
                                 "app_lsn": app_lsn,
@@ -1083,7 +1261,8 @@ impl MultiAppPlatformManager {
             )
     }
 
-    /// Periodic WORM 7-year archive compaction and time-series TTL pruning across all hosted app vaults.
+    /// Periodic WORM 7-year archive compaction, time-series TTL pruning, orphan staged-blob GC,
+    /// and local chunk quorum repair across all hosted app vaults.
     pub async fn run_periodic_maintenance(&self, now_ms: u64) {
         for inst in self.list_app_instances() {
             if inst.is_suspended() {
@@ -1095,6 +1274,30 @@ impl MultiAppPlatformManager {
             let _ = app_ctx.archive_expired_history(now_ms).await;
             for ts_cmd in inst.db.prepare_timeseries_retention_commands(now_ms) {
                 let _ = app_ctx.submit_scoped_cmd(ts_cmd).await;
+            }
+            if !inst.is_secondary_shared_vault {
+                let _ = inst.db.blob_vault().gc_expired_staged_blobs();
+                let _ = inst.db.blob_vault().repair_local_replica_chunks().await;
+            }
+        }
+    }
+
+    /// Marks all hosted virtual-host HTTP routers as draining (`x-hw-node-draining: 1`) so P2C
+    /// clients on every app subdomain steer away cleanly before listener shutdown.
+    pub fn mark_all_apps_draining(&self) {
+        for inst in self.list_app_instances() {
+            inst.sec_state
+                .node_draining
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Flushes dirty CoW MVCC pages to `.hwd` + `checkpoint.manifest` across all primary hosted
+    /// application vaults during graceful shutdown for `0 ms` cold-restart recovery.
+    pub fn checkpoint_all_vaults(&self) {
+        for inst in self.list_app_instances() {
+            if !inst.is_secondary_shared_vault {
+                let _ = inst.db.storage().checkpoint();
             }
         }
     }
@@ -1155,19 +1358,83 @@ impl HostedAppVaultBridge for MultiAppPlatformManager {
             }
         }
 
+        let shared_vault_opt = cert
+            .shared_vault_id
+            .as_ref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let (effective_slot_id, effective_sa_threshold, effective_sa_pks) =
+            if let Some(ref primary_id) = shared_vault_opt {
+                let primary_rec = existing_apps
+                    .iter()
+                    .find(|a| a.app_id == *primary_id)
+                    .ok_or_else(|| CmdOutcome::Rejected {
+                        code: RejectCode::NotFound,
+                        message: format!(
+                            "shared_vault_id '{primary_id}' does not match any active primary hosted vault"
+                        ),
+                    })?;
+                if primary_rec.is_secondary_shared_vault_api() {
+                    return Err(CmdOutcome::Rejected {
+                        code: RejectCode::AssertionFailed,
+                        message: format!(
+                            "shared_vault_id '{primary_id}' is itself a secondary API; point directly to primary vault '{}'",
+                            primary_rec.effective_vault_id()
+                        ),
+                    });
+                }
+                let primary_inst =
+                    self.get_app_instance(primary_id).ok_or_else(|| CmdOutcome::Rejected {
+                        code: RejectCode::NotFound,
+                        message: format!("Primary vault '{primary_id}' is not mounted"),
+                    })?;
+                let live_pol =
+                    primary_inst
+                        .live_policy
+                        .read()
+                        .clone()
+                        .unwrap_or(RollbackMultisigPolicy {
+                            threshold: primary_rec.app_superadmin_threshold,
+                            operator_pubkeys: primary_rec.app_superadmin_pubkeys.clone(),
+                        });
+                if !app_sa_pks.is_empty() {
+                    let mut a = app_sa_pks.clone();
+                    let mut b = live_pol.operator_pubkeys.clone();
+                    a.sort();
+                    b.sort();
+                    if cert.app_superadmin_threshold != live_pol.threshold || a != b {
+                        return Err(CmdOutcome::Rejected {
+                            code: RejectCode::AssertionFailed,
+                            message: format!(
+                                "Shared-vault API '{app_low}' must inherit (empty app_superadmins) or match primary vault '{primary_id}' M-of-N Superadmin policy"
+                            ),
+                        });
+                    }
+                }
+                (
+                    primary_rec.app_slot_id,
+                    live_pol.threshold,
+                    live_pol.operator_pubkeys,
+                )
+            } else {
+                (assigned_slot_id, cert.app_superadmin_threshold, app_sa_pks)
+            };
+
         let rec = PersistedHostedAppRecord {
             app_id: app_low,
-            app_slot_id: assigned_slot_id,
+            app_slot_id: effective_slot_id,
             display_name: cert.display_name.trim().to_string(),
             domains: clean_domains,
             hws_source: cert.hws_source,
             schema_epoch: 1,
+            shared_vault_id: shared_vault_opt,
             sovereign_governance: cert.sovereign_governance,
             suspended: false,
             max_rps_quota: cert.max_rps_quota,
             allowed_cors_origins: cert.allowed_cors_origins,
-            app_superadmin_threshold: cert.app_superadmin_threshold,
-            app_superadmin_pubkeys: app_sa_pks,
+            app_superadmin_threshold: effective_sa_threshold,
+            app_superadmin_pubkeys: effective_sa_pks,
             app_superadmin_epoch: 0,
             allow_superadmin_key_reset: cert.allow_superadmin_key_reset,
             require_encrypted_payloads: cert.require_encrypted_payloads,
@@ -1307,15 +1574,51 @@ impl HostedAppVaultBridge for MultiAppPlatformManager {
                 Ok((app_low, Some(rec), "recovered_app_superadmins".into(), 0))
             }
             HostedAppLifecycleOp::RetireAndZeroWipe => {
-                let vault_dir = self.apps_root_dir.join(&app_low);
+                if !rec.is_secondary_shared_vault_api() {
+                    let dependents: Vec<String> = existing_apps
+                        .iter()
+                        .filter(|a| {
+                            a.app_id != app_low
+                                && a.shared_vault_id
+                                    .as_deref()
+                                    .is_some_and(|sv| sv.eq_ignore_ascii_case(&app_low))
+                        })
+                        .map(|a| a.app_id.clone())
+                        .collect();
+                    if !dependents.is_empty() {
+                        return Err(CmdOutcome::Rejected {
+                            code: RejectCode::AssertionFailed,
+                            message: format!(
+                                "Cannot retire primary vault '{app_low}' while secondary shared-vault APIs {:?} are still attached; retire attached APIs first",
+                                dependents
+                            ),
+                        });
+                    }
+                }
                 if let Some(inst) = self.unregister_instance(&app_low) {
+                    inst.db.remove_named_signed_endpoint_executor(&app_low);
+                    let is_sec = inst.is_secondary_shared_vault;
+                    let slot = inst.app_slot_id;
+                    let vault_dir = inst.vault_dir.clone();
                     drop(inst);
+                    if !is_sec {
+                        self.mesh.unregister_scoped_chunk_store(slot);
+                        let _ = zero_wipe_and_remove_dir(&vault_dir);
+                    }
+                } else if !rec.is_secondary_shared_vault_api() {
+                    self.mesh.unregister_scoped_chunk_store(rec.app_slot_id);
+                    let vault_dir = self.apps_root_dir.join(&app_low);
+                    let _ = zero_wipe_and_remove_dir(&vault_dir);
                 }
                 if let Some(ref res) = self.tls_resolver {
                     res.remove_slot(&format!("app:{app_low}"));
                 }
-                let _ = zero_wipe_and_remove_dir(&vault_dir);
-                Ok((app_low, None, "retired_and_zero_wiped".into(), 0))
+                let action_str = if rec.is_secondary_shared_vault_api() {
+                    "retired_shared_vault_api"
+                } else {
+                    "retired_and_zero_wiped"
+                };
+                Ok((app_low, None, action_str.into(), 0))
             }
         }
     }
@@ -1365,6 +1668,15 @@ impl HostedAppVaultBridge for MultiAppPlatformManager {
                 message: format!("Invalid .hws schema in upgrade: {e}"),
             })?);
 
+        let siblings = self.sibling_schemas_for_vault(inst.app_slot_id, Some(app_id));
+        let additive_alters =
+            validate_shared_vault_hws_compatibility(&inst.db, &siblings, &compiled).map_err(
+                |message| CmdOutcome::Rejected {
+                    code: RejectCode::AssertionFailed,
+                    message,
+                },
+            )?;
+
         let mut cmds = Vec::new();
         if !compiled.ddl_sql.trim().is_empty() {
             cmds.push(StateMachineCmd {
@@ -1374,6 +1686,19 @@ impl HostedAppVaultBridge for MultiAppPlatformManager {
                 ),
                 payload: CmdPayload::SqlMutation {
                     sql: compiled.ddl_sql.clone(),
+                    params: SqlParams::new(),
+                    base_read_lsn: None,
+                },
+            });
+        }
+        for (idx, alter_sql) in additive_alters.into_iter().enumerate() {
+            cmds.push(StateMachineCmd {
+                idempotency_key: format!(
+                    "app:{app_id}:upg_auto_alter:{idx}:epoch_{}:{}",
+                    cert.next_schema_epoch, cert.nonce
+                ),
+                payload: CmdPayload::SqlMutation {
+                    sql: alter_sql,
                     params: SqlParams::new(),
                     base_read_lsn: None,
                 },
@@ -1422,6 +1747,7 @@ impl HostedAppVaultBridge for MultiAppPlatformManager {
         );
         let arc_self = self.self_arc_for_bridge();
         let new_router = arc_self.build_router_for_instance(&inst, &compiled, &new_hws_rt);
+        *inst.compiled.write() = compiled;
         *inst.hws_rt.write() = new_hws_rt;
         *inst.router.write() = new_router;
 
@@ -1516,6 +1842,33 @@ impl HostedAppVaultBridge for MultiAppPlatformManager {
             }
         }
 
+        // Pin static web assets directly in this app's isolated `SPACE_BLOB_MANIFESTS` + `BlobVault`
+        // so cold restarts and Elastic Edge-Replicas serve them automatically from the vault's chunk store!
+        if !pins.is_empty() {
+            let pin_cmds: Vec<StateMachineCmd> = pins
+                .iter()
+                .enumerate()
+                .map(|(idx, (m, retain))| StateMachineCmd {
+                    idempotency_key: format!(
+                        "app:{app_id}:static_pin:{}:{idx}:{}",
+                        cert.bundle.release_epoch, m.blob_id
+                    ),
+                    payload: CmdPayload::PinBlobManifest {
+                        manifest: m.clone(),
+                        retain_until_hlc: *retain,
+                    },
+                })
+                .collect();
+            let next_lsn = inst.db.applied_lsn() + 1;
+            let _ = inst.db.apply_committed_batch_with_sync_for_app(
+                Some(app_id),
+                next_lsn,
+                wave_hlc_ts,
+                &pin_cmds,
+                false,
+            );
+        }
+
         let clean_bundle = StaticWebBundleManifest {
             release_epoch: cert.bundle.release_epoch,
             files: normalized_files,
@@ -1527,7 +1880,7 @@ impl HostedAppVaultBridge for MultiAppPlatformManager {
         updated.static_web_bundle = Some(clean_bundle);
         updated.updated_at_lsn = platform_lsn;
         *inst.record.write() = updated.clone();
-        Ok((updated, pins))
+        Ok((updated, Vec::new()))
     }
 
     fn apply_scoped_app_cmd(
@@ -1551,7 +1904,8 @@ impl HostedAppVaultBridge for MultiAppPlatformManager {
         let next_app_lsn = inst.db.applied_lsn() + 1;
         let mut outcomes = inst
             .db
-            .apply_committed_batch_with_sync(
+            .apply_committed_batch_with_sync_for_app(
+                Some(&app_low),
                 next_app_lsn,
                 wave_hlc_ts,
                 std::slice::from_ref(cmd),
@@ -1593,10 +1947,47 @@ impl HostedAppVaultBridge for MultiAppPlatformManager {
         Ok(out)
     }
 
+    fn preverify_scoped_app_cmd(&self, app_id: &str, payload: &CmdPayload) {
+        if let Some(inst) = self.get_app_instance(app_id) {
+            inst.db
+                .preverify_remote_signed_cmd_for_app(Some(app_id), payload);
+        }
+    }
+
+    fn rotate_hosted_vault_deks(&self, mut new_base_dek: [u8; 32]) -> Result<(), HeartwoodDbError> {
+        for entry in self.apps_by_id.iter() {
+            let inst = entry.value();
+            if inst.is_secondary_shared_vault {
+                continue;
+            }
+            if let Some(mut sub_dek) = derive_app_vault_sub_dek(
+                Some(new_base_dek),
+                self.node_id,
+                &inst.app_id,
+                inst.app_slot_id,
+            ) {
+                let r1 = inst.db.storage().rotate_disk_encryption_key(sub_dek);
+                let r2 = inst.db.rotate_blob_chunk_store_dek(&sub_dek);
+                wipe_slice(&mut sub_dek);
+                r1?;
+                r2?;
+            }
+        }
+        *self.base_node_dek.write() = Some(new_base_dek);
+        wipe_slice(&mut new_base_dek);
+        Ok(())
+    }
+
     fn record_wave_checkpoint(&self, platform_lsn: u64) {
+        if self.apps_by_id.is_empty() {
+            return;
+        }
         let mut map: PinnedWaveVaults = BTreeMap::new();
         for entry in self.apps_by_id.iter() {
             let inst = entry.value();
+            if inst.is_secondary_shared_vault {
+                continue;
+            }
             map.insert(
                 inst.app_slot_id,
                 (inst.app_id.clone(), inst.db.storage().latest_snapshot()),
@@ -1629,6 +2020,9 @@ impl HostedAppVaultBridge for MultiAppPlatformManager {
                 let mut m = BTreeMap::new();
                 for entry in self.apps_by_id.iter() {
                     let inst = entry.value();
+                    if inst.is_secondary_shared_vault {
+                        continue;
+                    }
                     m.insert(
                         inst.app_slot_id,
                         (inst.app_id.clone(), inst.db.storage().latest_snapshot()),
@@ -1704,17 +2098,37 @@ impl HostedAppVaultBridge for MultiAppPlatformManager {
     ) -> Result<(), HeartwoodDbError> {
         let desired_ids: std::collections::BTreeSet<String> =
             apps.iter().map(|a| a.app_id.clone()).collect();
-        let existing_ids: Vec<String> = self.apps_by_id.iter().map(|e| e.key().clone()).collect();
-        for old_id in existing_ids {
+        let mut existing_list: Vec<(String, bool, u16, PathBuf)> = self
+            .apps_by_id
+            .iter()
+            .map(|e| {
+                let v = e.value();
+                (
+                    e.key().clone(),
+                    v.is_secondary_shared_vault,
+                    v.app_slot_id,
+                    v.vault_dir.clone(),
+                )
+            })
+            .collect();
+        // Retire secondary shared-vault APIs before primary vaults!
+        existing_list.sort_by_key(|(_, is_sec, _, _)| !*is_sec);
+        for (old_id, is_sec, slot, dir) in existing_list {
             if !desired_ids.contains(&old_id) {
-                let dir = self.apps_root_dir.join(&old_id);
-                let _ = self.unregister_instance(&old_id);
-                let _ = zero_wipe_and_remove_dir(&dir);
+                if let Some(inst) = self.unregister_instance(&old_id) {
+                    inst.db.remove_named_signed_endpoint_executor(&old_id);
+                }
+                if !is_sec {
+                    self.mesh.unregister_scoped_chunk_store(slot);
+                    let _ = zero_wipe_and_remove_dir(&dir);
+                }
             }
         }
 
+        let mut ordered_apps = apps.to_vec();
+        ordered_apps.sort_by_key(|r| (r.is_secondary_shared_vault_api(), r.app_slot_id));
         let arc_self = self.self_arc_for_bridge();
-        for rec in apps {
+        for rec in &ordered_apps {
             let inst = match self.get_app_instance(&rec.app_id) {
                 Some(existing) => {
                     *existing.record.write() = rec.clone();
@@ -1728,17 +2142,19 @@ impl HostedAppVaultBridge for MultiAppPlatformManager {
                     built
                 }
             };
-            if let Some(meta) = metas.iter().find(|m| m.app_slot_id == rec.app_slot_id) {
-                let slot_spaces = spaces.remove(&rec.app_slot_id).unwrap_or_default();
-                let img = StorageSnapshot {
-                    last_applied_lsn: meta.app_lsn,
-                    last_hlc_ts: meta.app_hlc_ts,
-                    catalog_meta: meta.catalog_meta.clone(),
-                    spaces: slot_spaces,
-                };
-                let snap_bytes = bincode::serialize(&img)
-                    .map_err(|e| HeartwoodDbError::Serialization(e.to_string()))?;
-                inst.db.import_snapshot(&snap_bytes)?;
+            if !rec.is_secondary_shared_vault_api() {
+                if let Some(meta) = metas.iter().find(|m| m.app_slot_id == rec.app_slot_id) {
+                    let slot_spaces = spaces.remove(&rec.app_slot_id).unwrap_or_default();
+                    let img = StorageSnapshot {
+                        last_applied_lsn: meta.app_lsn,
+                        last_hlc_ts: meta.app_hlc_ts,
+                        catalog_meta: meta.catalog_meta.clone(),
+                        spaces: slot_spaces,
+                    };
+                    let snap_bytes = bincode::serialize(&img)
+                        .map_err(|e| HeartwoodDbError::Serialization(e.to_string()))?;
+                    inst.db.import_snapshot(&snap_bytes)?;
+                }
             }
         }
         self.rebuild_domain_routing_tables();
@@ -1753,11 +2169,12 @@ impl MultiAppPlatformManager {
             platform_name: self.platform_name.clone(),
             node_id: self.node_id,
             apps_root_dir: self.apps_root_dir.clone(),
-            base_node_dek: self.base_node_dek,
+            base_node_dek: Arc::clone(&self.base_node_dek),
             platform_secret: self.platform_secret.clone(),
             require_authenticated_blob_uploads: self.require_authenticated_blob_uploads,
             platform_db: self.platform_db.clone(),
             bft: Arc::clone(&self.bft),
+            mesh: Arc::clone(&self.mesh),
             base_ctx: self.base_ctx.clone(),
             base_blobs: self.base_blobs.clone(),
             cap_authority: self.cap_authority.clone(),
@@ -1771,6 +2188,153 @@ impl MultiAppPlatformManager {
             wave_checkpoints: Mutex::new(VecDeque::new()),
         })
     }
+}
+
+/// Validates Rule 2 for Shared-Vault Subdomain APIs (and hot `.hws` schema upgrades):
+/// - Existing column SQL types in `vault_db`'s live `Catalog` cannot be altered.
+/// - `@e2ee` (and its `decrypt_by` role set), `@redacted`, and `@internal` protections declared
+///   on shared tables by any attached sibling `.hws` API cannot be stripped or weakened.
+/// - Emits additive `ALTER TABLE <tbl> ADD COLUMN ...` statements for any new nullable/defaulted
+///   columns added to already-existing tables on the shared vault.
+fn validate_shared_vault_hws_compatibility(
+    vault_db: &HeartwoodDatabase,
+    siblings: &[(String, Arc<HwsCompiledSchema>)],
+    candidate: &HwsCompiledSchema,
+) -> Result<Vec<String>, String> {
+    let catalog = vault_db.catalog_snapshot();
+    let mut additive_alters = Vec::new();
+
+    if !candidate.ddl_sql.trim().is_empty() {
+        let stmts = parse_sql(&candidate.ddl_sql)
+            .map_err(|e| format!("Failed parsing candidate DDL SQL: {e}"))?;
+        for stmt in stmts {
+            if let Statement::CreateTable(ct) = stmt {
+                let tbl_low = ct.name.to_ascii_lowercase();
+                if let Some(existing_tbl) = catalog.tables.get(&tbl_low) {
+                    for cand_col in &ct.columns {
+                        if let Some(ex_col) = existing_tbl
+                            .columns
+                            .iter()
+                            .find(|c| c.name.eq_ignore_ascii_case(&cand_col.name))
+                        {
+                            if ex_col.data_type != cand_col.data_type {
+                                return Err(format!(
+                                    "Shared-vault schema conflict on '{tbl_low}.{}': existing type {:?} cannot be changed to {:?}",
+                                    ex_col.name, ex_col.data_type, cand_col.data_type
+                                ));
+                            }
+                        } else {
+                            let has_hws_default = candidate
+                                .entity_by_sql_name
+                                .get(&tbl_low)
+                                .and_then(|t| {
+                                    t.fields
+                                        .iter()
+                                        .find(|f| f.name.eq_ignore_ascii_case(&cand_col.name))
+                                })
+                                .is_some_and(|f| f.default.is_some());
+                            if cand_col.not_null && !has_hws_default {
+                                return Err(format!(
+                                    "Shared-vault additive column '{tbl_low}.{}' must be nullable ('?') or declare a @default(...) value",
+                                    cand_col.name
+                                ));
+                            }
+                            if let Some(col_ddl) = render_additive_column_ddl(&tbl_low, cand_col) {
+                                additive_alters.push(col_ddl);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (sib_app_id, sib_schema) in siblings {
+        for (sql_tbl, cand_tbl) in &candidate.entity_by_sql_name {
+            let Some(sib_tbl) = sib_schema.entity_by_sql_name.get(sql_tbl) else {
+                continue;
+            };
+            for sib_f in &sib_tbl.fields {
+                let Some(cand_f) = cand_tbl
+                    .fields
+                    .iter()
+                    .find(|f| f.name.eq_ignore_ascii_case(&sib_f.name))
+                else {
+                    continue;
+                };
+                if sib_f.redacted && !cand_f.redacted {
+                    return Err(format!(
+                        "Shared-vault security violation on '{sql_tbl}.{}': cannot strip @redacted required by sibling API '{sib_app_id}'",
+                        sib_f.name
+                    ));
+                }
+                if sib_f.internal && !cand_f.internal {
+                    return Err(format!(
+                        "Shared-vault security violation on '{sql_tbl}.{}': cannot strip @internal required by sibling API '{sib_app_id}'",
+                        sib_f.name
+                    ));
+                }
+                if sib_f.e2ee != cand_f.e2ee {
+                    return Err(format!(
+                        "Shared-vault security violation on '{sql_tbl}.{}': @e2ee mismatch with sibling API '{sib_app_id}'",
+                        sib_f.name
+                    ));
+                }
+                if sib_f.e2ee {
+                    let mut a: Vec<String> = sib_f
+                        .e2ee_decrypt_roles
+                        .iter()
+                        .map(|r| r.trim().to_ascii_lowercase())
+                        .collect();
+                    let mut b: Vec<String> = cand_f
+                        .e2ee_decrypt_roles
+                        .iter()
+                        .map(|r| r.trim().to_ascii_lowercase())
+                        .collect();
+                    a.sort();
+                    b.sort();
+                    if a != b {
+                        return Err(format!(
+                            "Shared-vault security violation on '{sql_tbl}.{}': @e2ee(decrypt_by) roles {:?} do not match sibling API '{sib_app_id}' {:?}",
+                            sib_f.name, b, a
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(additive_alters)
+}
+
+fn render_additive_column_ddl(
+    sql_tbl: &str,
+    col: &heartwood_sql::ast::ColumnDef,
+) -> Option<String> {
+    let ty_sql = match col.data_type {
+        heartwood_btree::DataType::Uuid => "UUID".to_string(),
+        heartwood_btree::DataType::Text => "TEXT".to_string(),
+        heartwood_btree::DataType::BigInt => "BIGINT".to_string(),
+        heartwood_btree::DataType::Counter => "COUNTER".to_string(),
+        heartwood_btree::DataType::Ledger => "LEDGER".to_string(),
+        heartwood_btree::DataType::Double => "DOUBLE".to_string(),
+        heartwood_btree::DataType::Bool => "BOOL".to_string(),
+        heartwood_btree::DataType::Timestamp => "TIMESTAMP".to_string(),
+        heartwood_btree::DataType::Bytes => "BYTES".to_string(),
+        heartwood_btree::DataType::Blob => "BLOB".to_string(),
+        heartwood_btree::DataType::JsonDoc => "JSON".to_string(),
+    };
+    let mut def = format!("ALTER TABLE {sql_tbl} ADD COLUMN {} {ty_sql}", col.name);
+    if col.redacted {
+        def.push_str(" REDACTED");
+    }
+    if col.untracked {
+        def.push_str(" UNTRACKED");
+    }
+    if col.e2ee {
+        def.push_str(" E2EE");
+    }
+    Some(def)
 }
 
 /// Zero-hop in-process L7 Virtual-Host Router middleware (`SNI` + `Host` / `:authority`).

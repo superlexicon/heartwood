@@ -12,18 +12,28 @@ blake3.workspace = true
 chacha20poly1305.workspace = true
 dashmap.workspace = true
 futures-util.workspace = true
-heartwood-bft.workspace = true
 heartwood-schema.workspace = true
 heartwood-wal.workspace = true
 hex.workspace = true
 parking_lot.workspace = true
-reqwest.workspace = true
 ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+heartwood-bft.workspace = true
+reqwest.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 
-[dev-dependencies]
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }
+js-sys = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
+tokio = { version = "1.42", default-features = false, features = ["sync", "macros"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 reference-hws-showcase = { path = "../../apps/reference-hws-showcase" }
 tempfile.workspace = true

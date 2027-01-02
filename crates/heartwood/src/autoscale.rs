@@ -167,7 +167,7 @@ pub fn spawn_autoscale_daemon(
 
     tokio::spawn(async move {
         let agent_http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(25))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let mut configured_once = false;
@@ -643,6 +643,23 @@ pub async fn spawn_standby_host_agent(
 }
 
 async fn handle_apply_lease(
+    state: Arc<AsyncMutex<StandbyAgentInner>>,
+    mirror: Arc<Mutex<StandbyAgentStatus>>,
+    cert: AutoscaleLeaseCert,
+) -> Response {
+    // Run inside an independent spawned Tokio task so HTTP client timeouts or TCP disconnects
+    // mid-boot can NEVER cancel `handle_apply_lease_inner` and orphan an untracked replica handle!
+    match tokio::spawn(handle_apply_lease_inner(state, mirror, cert)).await {
+        Ok(resp) => resp,
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_apply_lease_inner(
     state: Arc<AsyncMutex<StandbyAgentInner>>,
     mirror: Arc<Mutex<StandbyAgentStatus>>,
     cert: AutoscaleLeaseCert,

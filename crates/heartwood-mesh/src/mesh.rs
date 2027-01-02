@@ -35,6 +35,7 @@ pub struct TonicMtlsMesh {
     node_id: u64,
     identity: NodeMtlsIdentity,
     chunk_store: LocalChunkStore,
+    scoped_chunk_stores: Arc<DashMap<u16, LocalChunkStore>>,
     channels: DashMap<String, Channel>,
     forward_channels: DashMap<String, Channel>,
     bft_ref: OnceLock<Weak<MysticetiNode>>,
@@ -50,10 +51,19 @@ impl TonicMtlsMesh {
             node_id,
             identity,
             chunk_store,
+            scoped_chunk_stores: Arc::new(DashMap::new()),
             channels: DashMap::new(),
             forward_channels: DashMap::new(),
             bft_ref: OnceLock::new(),
         })
+    }
+
+    pub fn register_scoped_chunk_store(&self, slot_id: u16, store: LocalChunkStore) {
+        self.scoped_chunk_stores.insert(slot_id, store);
+    }
+
+    pub fn unregister_scoped_chunk_store(&self, slot_id: u16) {
+        self.scoped_chunk_stores.remove(&slot_id);
     }
 
     pub fn bind_bft(&self, node: &Arc<MysticetiNode>) {
@@ -146,6 +156,7 @@ impl TonicMtlsMesh {
         let svc = MeshRpcHandler {
             bft,
             chunk_store: self.chunk_store.clone(),
+            scoped_chunk_stores: Arc::clone(&self.scoped_chunk_stores),
         };
         let tls_cfg = self.identity.server_tls_config();
 
@@ -483,9 +494,16 @@ impl PeerChunkMesh for TonicMtlsMesh {
     ) -> BoxChunkFuture<'a, Result<(), ChunkStoreError>> {
         Box::pin(async move {
             if target_node_id == self.node_id {
-                return self
-                    .chunk_store
-                    .store_encrypted_verified(blake3_hex, &encrypted_bytes);
+                let Some((store, bare_hex)) = resolve_scoped_chunk_target(
+                    &self.chunk_store,
+                    &self.scoped_chunk_stores,
+                    blake3_hex,
+                ) else {
+                    return Err(ChunkStoreError::ChunkUnavailable(blake3_hex.to_string()));
+                };
+                return store
+                    .store_verified_plaintext(bare_hex, &encrypted_bytes)
+                    .or_else(|_| store.store_encrypted_verified(bare_hex, &encrypted_bytes));
             }
             let addr = self.resolve_peer_addr(target_node_id).ok_or_else(|| {
                 ChunkStoreError::Mesh(format!("Unknown peer node {target_node_id}"))
@@ -520,7 +538,14 @@ impl PeerChunkMesh for TonicMtlsMesh {
     ) -> BoxChunkFuture<'a, Result<Option<Vec<u8>>, ChunkStoreError>> {
         Box::pin(async move {
             if source_node_id == self.node_id {
-                return self.chunk_store.read_encrypted(blake3_hex);
+                let Some((store, bare_hex)) = resolve_scoped_chunk_target(
+                    &self.chunk_store,
+                    &self.scoped_chunk_stores,
+                    blake3_hex,
+                ) else {
+                    return Ok(None);
+                };
+                return store.read_plaintext_verified(bare_hex);
             }
             let Some(addr) = self.resolve_peer_addr(source_node_id) else {
                 return Ok(None);
@@ -551,6 +576,25 @@ impl PeerChunkMesh for TonicMtlsMesh {
 struct MeshRpcHandler {
     bft: Arc<MysticetiNode>,
     chunk_store: LocalChunkStore,
+    scoped_chunk_stores: Arc<DashMap<u16, LocalChunkStore>>,
+}
+
+fn resolve_scoped_chunk_target<'a>(
+    default_store: &LocalChunkStore,
+    scoped: &DashMap<u16, LocalChunkStore>,
+    wire_key: &'a str,
+) -> Option<(LocalChunkStore, &'a str)> {
+    if let Some(rest) = wire_key.strip_prefix('v') {
+        if let Some((slot_str, bare_hex)) = rest.split_once(':') {
+            if !slot_str.is_empty() && slot_str.bytes().all(|b| b.is_ascii_digit()) {
+                let slot_id: u16 = slot_str.parse().ok()?;
+                return scoped
+                    .get(&slot_id)
+                    .map(|entry| (entry.value().clone(), bare_hex));
+            }
+        }
+    }
+    Some((default_store.clone(), wire_key))
 }
 
 #[tonic::async_trait]
@@ -738,15 +782,21 @@ impl ClusterMeshService for MeshRpcHandler {
         request: Request<PutChunkRequest>,
     ) -> Result<Response<PutChunkResponse>, Status> {
         let r = request.into_inner();
-        // Each validator encrypts local chunks under its own isolated `disk_encryption_key`.
+        let Some((store, bare_hex)) = resolve_scoped_chunk_target(
+            &self.chunk_store,
+            &self.scoped_chunk_stores,
+            &r.blake3_hex,
+        ) else {
+            return Err(Status::not_found(format!(
+                "Target hosted vault chunk store not registered for '{}'",
+                r.blake3_hex
+            )));
+        };
+        // Each validator encrypts local chunks under its own isolated `disk_encryption_key` (or vault `sub_dek`).
         // Over SPIFFE mTLS 1.3, verify BLAKE3 integrity and seal locally with this node's DEK!
-        let res = self
-            .chunk_store
-            .store_verified_plaintext(&r.blake3_hex, &r.encrypted_data)
-            .or_else(|_| {
-                self.chunk_store
-                    .store_encrypted_verified(&r.blake3_hex, &r.encrypted_data)
-            });
+        let res = store
+            .store_verified_plaintext(bare_hex, &r.encrypted_data)
+            .or_else(|_| store.store_encrypted_verified(bare_hex, &r.encrypted_data));
         res.map_err(|e| Status::invalid_argument(format!("Chunk verification failed: {e}")))?;
         Ok(Response::new(PutChunkResponse {
             stored: true,
@@ -759,9 +809,18 @@ impl ClusterMeshService for MeshRpcHandler {
         request: Request<GetChunkRequest>,
     ) -> Result<Response<GetChunkResponse>, Status> {
         let r = request.into_inner();
-        match self
-            .chunk_store
-            .read_plaintext_verified(&r.blake3_hex)
+        let Some((store, bare_hex)) = resolve_scoped_chunk_target(
+            &self.chunk_store,
+            &self.scoped_chunk_stores,
+            &r.blake3_hex,
+        ) else {
+            return Ok(Response::new(GetChunkResponse {
+                found: false,
+                encrypted_data: Vec::new(),
+            }));
+        };
+        match store
+            .read_plaintext_verified(bare_hex)
             .map_err(|e| Status::internal(e.to_string()))?
         {
             Some(bytes) => Ok(Response::new(GetChunkResponse {
@@ -780,9 +839,13 @@ impl ClusterMeshService for MeshRpcHandler {
         request: Request<HasChunkRequest>,
     ) -> Result<Response<HasChunkResponse>, Status> {
         let r = request.into_inner();
-        Ok(Response::new(HasChunkResponse {
-            exists: self.chunk_store.has_chunk(&r.blake3_hex),
-        }))
+        let exists = resolve_scoped_chunk_target(
+            &self.chunk_store,
+            &self.scoped_chunk_stores,
+            &r.blake3_hex,
+        )
+        .is_some_and(|(store, bare_hex)| store.has_chunk(bare_hex));
+        Ok(Response::new(HasChunkResponse { exists }))
     }
 
     async fn forward_client_write(

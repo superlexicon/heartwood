@@ -63,6 +63,154 @@ pub const LETS_ENCRYPT_STAGING_DIRECTORY: &str =
 pub const DEFAULT_ROUTE53_ENDPOINT: &str = "https://route53.amazonaws.com";
 pub const DEFAULT_EC2_IMDS_ENDPOINT: &str = "http://169.254.169.254";
 
+// =============================================================================
+// Pure-Rust RFC 5280 ASN.1 DER X.509 `Validity` (`notBefore` / `notAfter`) Parser
+// =============================================================================
+
+fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    if input.len() < 2 {
+        return None;
+    }
+    let tag = input[0];
+    let first_len = input[1];
+    let (len, hdr_len) = if (first_len & 0x80) == 0 {
+        (first_len as usize, 2usize)
+    } else {
+        let num_bytes = (first_len & 0x7F) as usize;
+        if num_bytes == 0 || num_bytes > 4 || input.len() < 2 + num_bytes {
+            return None;
+        }
+        let mut l = 0usize;
+        for &b in &input[2..2 + num_bytes] {
+            l = (l << 8) | (b as usize);
+        }
+        (l, 2 + num_bytes)
+    };
+    let end = hdr_len.checked_add(len)?;
+    if end > input.len() {
+        return None;
+    }
+    Some((tag, &input[hdr_len..end], &input[end..]))
+}
+
+/// Howard Hinnant's Gregorian civil-date to Unix epoch days algorithm (exact across all leap years).
+fn days_from_civil_utc(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn parse_two_digits(b: &[u8]) -> Option<u32> {
+    if b.len() != 2 || !b[0].is_ascii_digit() || !b[1].is_ascii_digit() {
+        return None;
+    }
+    Some(((b[0] - b'0') as u32) * 10 + ((b[1] - b'0') as u32))
+}
+
+fn parse_asn1_time_ms(tag: u8, raw: &[u8]) -> Option<u64> {
+    if !raw.ends_with(b"Z") {
+        return None;
+    }
+    let body = &raw[..raw.len() - 1];
+    let (year, rest) = match tag {
+        // RFC 5280 §4.1.2.5.1 UTCTime: YYMMDDHHMMSSZ (YY >= 50 => 19YY, YY < 50 => 20YY)
+        0x17 => {
+            if body.len() < 10 {
+                return None;
+            }
+            let yy = parse_two_digits(&body[0..2])? as i64;
+            let yr = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+            (yr, &body[2..])
+        }
+        // RFC 5280 §4.1.2.5.2 GeneralizedTime: YYYYMMDDHHMMSS[.fff]Z
+        0x18 => {
+            if body.len() < 12 {
+                return None;
+            }
+            let hi = parse_two_digits(&body[0..2])? as i64;
+            let lo = parse_two_digits(&body[2..4])? as i64;
+            (hi * 100 + lo, &body[4..])
+        }
+        _ => return None,
+    };
+    if rest.len() < 8 {
+        return None;
+    }
+    let month = parse_two_digits(&rest[0..2])?;
+    let day = parse_two_digits(&rest[2..4])?;
+    let hour = parse_two_digits(&rest[4..6])?;
+    let min = parse_two_digits(&rest[6..8])?;
+    let sec = if rest.len() >= 10 {
+        parse_two_digits(&rest[8..10])?
+    } else {
+        0
+    };
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || min > 59
+        || sec > 60
+    {
+        return None;
+    }
+    let days = days_from_civil_utc(year, month, day);
+    let total_secs = days
+        .saturating_mul(86_400)
+        .saturating_add((hour as i64) * 3_600 + (min as i64) * 60 + (sec as i64));
+    if total_secs < 0 {
+        return Some(0);
+    }
+    Some((total_secs as u64).saturating_mul(1_000))
+}
+
+/// Parses `(not_before_ms, not_after_ms)` directly from a DER-encoded RFC 5280 X.509 certificate.
+pub fn parse_x509_der_validity_ms(cert_der: &[u8]) -> Option<(u64, u64)> {
+    let (0x30, cert_seq, _) = read_der_tlv(cert_der)? else {
+        return None;
+    };
+    let (0x30, tbs_seq, _) = read_der_tlv(cert_seq)? else {
+        return None;
+    };
+    let (first_tag, _, mut cursor) = read_der_tlv(tbs_seq)?;
+    if first_tag == 0xA0 {
+        // Explicit `[0] Version` present (v2/v3); consume `serialNumber` next
+        let (0x02, _, next) = read_der_tlv(cursor)? else {
+            return None;
+        };
+        cursor = next;
+    } else if first_tag != 0x02 {
+        return None;
+    }
+    // Skip `signature AlgorithmIdentifier` (`0x30`) and `issuer Name` (`0x30`)
+    let (0x30, _, next) = read_der_tlv(cursor)? else {
+        return None;
+    };
+    let (0x30, _, next) = read_der_tlv(next)? else {
+        return None;
+    };
+    let (0x30, validity_seq, _) = read_der_tlv(next)? else {
+        return None;
+    };
+    let (nb_tag, nb_raw, val_rest) = read_der_tlv(validity_seq)?;
+    let (na_tag, na_raw, _) = read_der_tlv(val_rest)?;
+    let nb_ms = parse_asn1_time_ms(nb_tag, nb_raw)?;
+    let na_ms = parse_asn1_time_ms(na_tag, na_raw)?;
+    Some((nb_ms, na_ms))
+}
+
+/// Parses `(not_before_ms, not_after_ms)` from the leaf (first) X.509 certificate in a PEM chain,
+/// enabling automatic `2/3`-lifetime renewal across 90-day, 47-day (CA/B Forum SC-081), and 6-day certs.
+pub fn parse_x509_pem_validity_ms(cert_chain_pem: &str) -> Option<(u64, u64)> {
+    let mut reader = std::io::BufReader::new(cert_chain_pem.as_bytes());
+    let first_cert = rustls_pemfile::certs(&mut reader).next()?.ok()?;
+    parse_x509_der_validity_ms(first_cert.as_ref())
+}
+
 type HmacSha256 = Hmac<Sha256>;
 
 fn current_unix_ms() -> u64 {
@@ -748,7 +896,10 @@ async fn apply_route53_txt_and_wait_insync(
 
     if let Some(change_id) = extract_xml_tag(&resp_xml, "Id") {
         let clean_id = change_id.trim_start_matches('/');
-        let deadline = Instant::now() + Duration::from_secs(45);
+        // AWS Route 53 global edge propagation (`GetChange == INSYNC`) typically takes 35–75 s.
+        // Poll quickly at first so local mock tests complete in < 5 ms, then back off to 1 s polls.
+        let deadline = Instant::now() + Duration::from_secs(110);
+        let mut poll_idx = 0u32;
         while Instant::now() < deadline {
             if resp_xml.contains("<Status>INSYNC</Status>") {
                 return Ok(());
@@ -765,7 +916,13 @@ async fn apply_route53_txt_and_wait_insync(
             if extract_xml_tag(&poll_xml, "Status") == Some("INSYNC") {
                 return Ok(());
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            poll_idx = poll_idx.saturating_add(1);
+            let sleep_dur = if poll_idx <= 8 {
+                Duration::from_millis(120)
+            } else {
+                Duration::from_millis(1_000)
+            };
+            tokio::time::sleep(sleep_dur).await;
         }
         anyhow::bail!("Timed out waiting for Route 53 change {clean_id} to reach INSYNC");
     }
@@ -822,9 +979,11 @@ struct AcmeAuthorizationResponse {
     challenges: Vec<AcmeChallengeDto>,
 }
 
-struct AcmeAccountClient {
+pub struct AcmeAccountClient {
     http: reqwest::Client,
     dir: AcmeDirectory,
+    directory_url: String,
+    contacts: Vec<String>,
     keypair: EcdsaKeyPair,
     jwk_value: serde_json::Value,
     jwk_thumbprint: String,
@@ -832,11 +991,24 @@ struct AcmeAccountClient {
     cached_nonce: Mutex<Option<String>>,
 }
 
+fn acme_account_secret_filename(directory_url: &str, contacts: &[String]) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"HW_ACME_ACCOUNT_KEY_ID_V1:");
+    h.update(directory_url.trim().as_bytes());
+    for c in contacts {
+        h.update(b"|");
+        h.update(c.trim().to_ascii_lowercase().as_bytes());
+    }
+    let hex = h.finalize().to_hex();
+    format!("acme_account_{}.hwsec", &hex[..16])
+}
+
 impl AcmeAccountClient {
-    async fn connect(
+    async fn connect_with_storage_cache(
         http: reqwest::Client,
         directory_url: &str,
         contacts: &[String],
+        db: Option<&HeartwoodDatabase>,
     ) -> anyhow::Result<Self> {
         let dir: AcmeDirectory = http
             .get(directory_url)
@@ -846,11 +1018,45 @@ impl AcmeAccountClient {
             .json()
             .await?;
         let rng = SystemRandom::new();
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
-            .map_err(|_| anyhow::anyhow!("Failed generating ACME P-256 account keypair"))?;
-        let keypair =
-            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
-                .map_err(|_| anyhow::anyhow!("Failed loading ACME P-256 PKCS#8"))?;
+        let secret_fname = acme_account_secret_filename(directory_url, contacts);
+        let secret_aad = format!("HW_LOCAL_SECRET_V1:{secret_fname}");
+
+        let loaded_pkcs8 = db.and_then(|d| {
+            d.storage()
+                .open_local_secret_file(&secret_fname, secret_aad.as_bytes())
+                .ok()
+                .flatten()
+        });
+
+        let (mut pkcs8_bytes, generated_fresh) = match loaded_pkcs8 {
+            Some(bytes)
+                if EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &bytes, &rng)
+                    .is_ok() =>
+            {
+                (bytes, false)
+            }
+            _ => {
+                let generated_pkcs8 =
+                    EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+                        .map_err(|_| anyhow::anyhow!("Failed generating ACME P-256 account keypair"))?;
+                (generated_pkcs8.as_ref().to_vec(), true)
+            }
+        };
+
+        let keypair_res =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8_bytes, &rng)
+                .map_err(|_| anyhow::anyhow!("Failed loading ACME P-256 PKCS#8"));
+        if generated_fresh {
+            if let Some(d) = db {
+                let _ = d.storage().seal_local_secret_file(
+                    &secret_fname,
+                    secret_aad.as_bytes(),
+                    &pkcs8_bytes,
+                );
+            }
+        }
+        wipe_slice(&mut pkcs8_bytes);
+        let keypair = keypair_res?;
         let pub_bytes = keypair.public_key().as_ref();
         if pub_bytes.len() != 65 || pub_bytes[0] != 0x04 {
             anyhow::bail!("Unexpected SEC1 uncompressed P-256 public key length");
@@ -875,6 +1081,8 @@ impl AcmeAccountClient {
         let mut client = Self {
             http,
             dir,
+            directory_url: directory_url.to_string(),
+            contacts: contacts.to_vec(),
             keypair,
             jwk_value,
             jwk_thumbprint,
@@ -1021,20 +1229,59 @@ pub async fn run_single_acme_issuance_cycle_for_slot(
     target_domains: &[String],
     extra_standby_recipients: &[(u64, [u8; 32])],
 ) -> anyhow::Result<u64> {
+    let mut one_shot_cache: Option<Arc<AcmeAccountClient>> = None;
+    run_single_acme_issuance_cycle_for_slot_cached(
+        bft,
+        opts,
+        cert_slot_id,
+        target_domains,
+        extra_standby_recipients,
+        &mut one_shot_cache,
+    )
+    .await
+}
+
+async fn run_single_acme_issuance_cycle_for_slot_cached(
+    bft: &Arc<MysticetiNode>,
+    opts: &AcmeClusterOptions,
+    cert_slot_id: &str,
+    target_domains: &[String],
+    extra_standby_recipients: &[(u64, [u8; 32])],
+    account_cache: &mut Option<Arc<AcmeAccountClient>>,
+) -> anyhow::Result<u64> {
     if target_domains.is_empty() {
         anyhow::bail!("ACME target_domains must not be empty");
     }
-    let mut http_builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(6))
-        .timeout(Duration::from_secs(20));
-    if let Some(ref pem) = opts.acme_ca_root_pem {
-        let cert = reqwest::Certificate::from_pem(pem.as_bytes())?;
-        http_builder = http_builder.add_root_certificate(cert);
-    }
-    let http = http_builder.build()?;
 
-    let acme =
-        AcmeAccountClient::connect(http, &opts.directory_url, &opts.contact_emails).await?;
+    let acme = match account_cache {
+        Some(existing)
+            if existing.directory_url == opts.directory_url
+                && existing.contacts == opts.contact_emails =>
+        {
+            Arc::clone(existing)
+        }
+        _ => {
+            let mut http_builder = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(6))
+                .timeout(Duration::from_secs(20));
+            if let Some(ref pem) = opts.acme_ca_root_pem {
+                let cert = reqwest::Certificate::from_pem(pem.as_bytes())?;
+                http_builder = http_builder.add_root_certificate(cert);
+            }
+            let http = http_builder.build()?;
+            let connected = Arc::new(
+                AcmeAccountClient::connect_with_storage_cache(
+                    http,
+                    &opts.directory_url,
+                    &opts.contact_emails,
+                    Some(bft.db()),
+                )
+                .await?,
+            );
+            *account_cache = Some(Arc::clone(&connected));
+            connected
+        }
+    };
 
     let identifiers: Vec<serde_json::Value> = target_domains
         .iter()
@@ -1054,124 +1301,146 @@ pub async fn run_single_acme_issuance_cycle_for_slot(
     let order_has_wildcard = target_domains.iter().any(|d| d.trim().starts_with("*."));
     let mut published_challenge_ids: Vec<String> = Vec::new();
 
-    for authz_url in &order.authorizations {
-        let (_, authz_bytes) = acme.signed_jws_post(authz_url, None).await?;
-        let authz: AcmeAuthorizationResponse = serde_json::from_slice(&authz_bytes)?;
-        if authz.status == "valid" {
-            continue;
-        }
-        let is_wildcard =
-            authz.wildcard.unwrap_or(false) || authz.identifier.value.starts_with("*.");
-        let base_domain = authz
-            .identifier
-            .value
-            .trim_start_matches("*.")
-            .to_ascii_lowercase();
+    let authz_loop_res: anyhow::Result<()> = async {
+        for authz_url in &order.authorizations {
+            let (_, authz_bytes) = acme.signed_jws_post(authz_url, None).await?;
+            let authz: AcmeAuthorizationResponse = serde_json::from_slice(&authz_bytes)?;
+            if authz.status == "valid" {
+                continue;
+            }
+            let is_wildcard =
+                authz.wildcard.unwrap_or(false) || authz.identifier.value.starts_with("*.");
+            let base_domain = authz
+                .identifier
+                .value
+                .trim_start_matches("*.")
+                .to_ascii_lowercase();
 
-        // Single Best Design Pattern Auto-Routing:
-        // - Wildcard order (`*.domain` + optional base `domain` sharing `_acme-challenge.domain` CNAME)
-        //   -> BFT-delegated Route 53 `DNS-01` on `Z_ACME_ONLY`
-        // - Explicit domain order -> Port-443 `TLS-ALPN-01` (with `HTTP-01` fallback)
-        let (kind, ch_dto) = if is_wildcard || order_has_wildcard {
-            let c = authz
-                .challenges
-                .iter()
-                .find(|c| c.ch_type == "dns-01")
-                .ok_or_else(|| {
-                    anyhow::anyhow!("ACME CA did not offer dns-01 for {base_domain}")
-                })?;
-            (AcmeChallengeKind::Dns01Route53, c.clone())
-        } else if let Some(c) = authz.challenges.iter().find(|c| c.ch_type == "tls-alpn-01") {
-            (AcmeChallengeKind::TlsAlpn01, c.clone())
-        } else if let Some(c) = authz.challenges.iter().find(|c| c.ch_type == "http-01") {
-            (AcmeChallengeKind::Http01, c.clone())
-        } else {
-            anyhow::bail!("No supported ACME challenge offered for {base_domain}");
-        };
-
-        let key_auth = format!("{}.{}", ch_dto.token, acme.jwk_thumbprint);
-        let mut sha = Sha256::new();
-        sha.update(key_auth.as_bytes());
-        let sha256_digest: [u8; 32] = sha.finalize().into();
-
-        let challenge_id = format!("acme:{}:{}:{}", base_domain, ch_dto.ch_type, ch_dto.token);
-        let now_ms = current_unix_ms();
-        let rec = AcmeChallengeRecord {
-            challenge_id: challenge_id.clone(),
-            kind,
-            domain: base_domain.clone(),
-            token: ch_dto.token.clone(),
-            key_authorization: key_auth,
-            sha256_digest,
-            proposer_node_id: my_id,
-            dns_published_by_node: None,
-            expires_at_ms: now_ms + 10 * 60_000,
-        };
-        let proof = canonical_acme_challenge_proof_bytes(&rec);
-        let sig = bft.sign_node_proof(&proof);
-        bft.submit_write(StateMachineCmd {
-            idempotency_key: format!("acme:ch:upsert:{challenge_id}"),
-            payload: CmdPayload::UpsertAcmeChallenge {
-                record: rec,
-                validator_sig: sig,
-            },
-        })
-        .await?;
-        published_challenge_ids.push(challenge_id.clone());
-
-        // If `Dns01Route53`, wait for the cluster's AWS Route 53 publisher validator to write
-        // the `TXT` RRSet to `Z_ACME_ONLY` and confirm `GetChange == INSYNC`!
-        if kind == AcmeChallengeKind::Dns01Route53 {
-            let dns_deadline = Instant::now() + Duration::from_secs(30);
-            loop {
-                let ready = bft
-                    .db()
-                    .active_acme_challenges(current_unix_ms())
+            // Single Best Design Pattern Auto-Routing:
+            // - Wildcard order (`*.domain` + optional base `domain` sharing `_acme-challenge.domain` CNAME)
+            //   -> BFT-delegated Route 53 `DNS-01` on `Z_ACME_ONLY`
+            // - Explicit domain order -> Port-443 `TLS-ALPN-01` (with `HTTP-01` fallback)
+            let (kind, ch_dto) = if is_wildcard || order_has_wildcard {
+                let c = authz
+                    .challenges
                     .iter()
-                    .any(|r| r.challenge_id == challenge_id && r.dns_published_by_node.is_some());
-                if ready {
+                    .find(|c| c.ch_type == "dns-01")
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("ACME CA did not offer dns-01 for {base_domain}")
+                    })?;
+                (AcmeChallengeKind::Dns01Route53, c.clone())
+            } else if let Some(c) = authz.challenges.iter().find(|c| c.ch_type == "tls-alpn-01") {
+                (AcmeChallengeKind::TlsAlpn01, c.clone())
+            } else if let Some(c) = authz.challenges.iter().find(|c| c.ch_type == "http-01") {
+                (AcmeChallengeKind::Http01, c.clone())
+            } else {
+                anyhow::bail!("No supported ACME challenge offered for {base_domain}");
+            };
+
+            let key_auth = format!("{}.{}", ch_dto.token, acme.jwk_thumbprint);
+            let mut sha = Sha256::new();
+            sha.update(key_auth.as_bytes());
+            let sha256_digest: [u8; 32] = sha.finalize().into();
+
+            let challenge_id =
+                format!("acme:{}:{}:{}", base_domain, ch_dto.ch_type, ch_dto.token);
+            let now_ms = current_unix_ms();
+            let rec = AcmeChallengeRecord {
+                challenge_id: challenge_id.clone(),
+                kind,
+                domain: base_domain.clone(),
+                token: ch_dto.token.clone(),
+                key_authorization: key_auth,
+                sha256_digest,
+                proposer_node_id: my_id,
+                dns_published_by_node: None,
+                expires_at_ms: now_ms + 10 * 60_000,
+            };
+            let proof = canonical_acme_challenge_proof_bytes(&rec);
+            let sig = bft.sign_node_proof(&proof);
+            bft.submit_write(StateMachineCmd {
+                idempotency_key: format!("acme:ch:upsert:{challenge_id}"),
+                payload: CmdPayload::UpsertAcmeChallenge {
+                    record: rec,
+                    validator_sig: sig,
+                },
+            })
+            .await?;
+            published_challenge_ids.push(challenge_id.clone());
+
+            // If `Dns01Route53`, wait up to 120 s (Route 53 global INSYNC SLA) for the cluster's
+            // AWS Route 53 publisher validator to write the `TXT` RRSet to `Z_ACME_ONLY`!
+            if kind == AcmeChallengeKind::Dns01Route53 {
+                let dns_deadline = Instant::now() + Duration::from_secs(120);
+                let mut wait_ticks = 0u32;
+                loop {
+                    let ready = bft
+                        .db()
+                        .active_acme_challenges(current_unix_ms())
+                        .iter()
+                        .any(|r| {
+                            r.challenge_id == challenge_id && r.dns_published_by_node.is_some()
+                        });
+                    if ready {
+                        break;
+                    }
+                    if Instant::now() >= dns_deadline {
+                        anyhow::bail!(
+                            "Timed out waiting for AWS Route 53 validator to publish DNS-01 TXT for {base_domain}"
+                        );
+                    }
+                    wait_ticks = wait_ticks.saturating_add(1);
+                    let sleep_dur = if wait_ticks <= 15 {
+                        Duration::from_millis(80)
+                    } else {
+                        Duration::from_millis(500)
+                    };
+                    tokio::time::sleep(sleep_dur).await;
+                }
+            } else {
+                // Brief settle window so `(N - Q)` tail peers and active Elastic Replicas also apply
+                // `SPACE_ACME_CHALLENGES` before the ACME CA's multi-perspective probe connects!
+                tokio::time::sleep(Duration::from_millis(90)).await;
+            }
+
+            // Trigger ACME CA validation (`POST challenge.url` with `{}`)
+            let empty_obj = serde_json::json!({});
+            let _ = acme.signed_jws_post(&ch_dto.url, Some(&empty_obj)).await?;
+
+            // Poll authorization until `"valid"` (90 s multi-perspective CAA/VA validation deadline)
+            let auth_deadline = Instant::now() + Duration::from_secs(90);
+            let mut poll_ticks = 0u32;
+            loop {
+                let (_, poll_bytes) = acme.signed_jws_post(authz_url, None).await?;
+                let polled: AcmeAuthorizationResponse = serde_json::from_slice(&poll_bytes)?;
+                if polled.status == "valid" {
                     break;
                 }
-                if Instant::now() >= dns_deadline {
+                if polled.status == "invalid" {
                     anyhow::bail!(
-                        "Timed out waiting for AWS Route 53 validator to publish DNS-01 TXT for {base_domain}"
+                        "ACME authorization became invalid for {}: {}",
+                        base_domain,
+                        String::from_utf8_lossy(&poll_bytes)
                     );
                 }
-                tokio::time::sleep(Duration::from_millis(80)).await;
+                if Instant::now() >= auth_deadline {
+                    anyhow::bail!("Timed out waiting for ACME authorization on {base_domain}");
+                }
+                poll_ticks = poll_ticks.saturating_add(1);
+                let sleep_dur = if poll_ticks <= 12 {
+                    Duration::from_millis(80)
+                } else {
+                    Duration::from_millis(750)
+                };
+                tokio::time::sleep(sleep_dur).await;
             }
-        } else {
-            // Brief settle window so `(N - Q)` tail peers and active Elastic Replicas also apply
-            // `SPACE_ACME_CHALLENGES` before the ACME CA's multi-perspective probe connects!
-            tokio::time::sleep(Duration::from_millis(90)).await;
         }
-
-        // Trigger ACME CA validation (`POST challenge.url` with `{}`)
-        let empty_obj = serde_json::json!({});
-        let _ = acme.signed_jws_post(&ch_dto.url, Some(&empty_obj)).await?;
-
-        // Poll authorization until `"valid"`
-        let auth_deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let (_, poll_bytes) = acme.signed_jws_post(authz_url, None).await?;
-            let polled: AcmeAuthorizationResponse = serde_json::from_slice(&poll_bytes)?;
-            if polled.status == "valid" {
-                break;
-            }
-            if polled.status == "invalid" {
-                anyhow::bail!(
-                    "ACME authorization became invalid for {}: {}",
-                    base_domain,
-                    String::from_utf8_lossy(&poll_bytes)
-                );
-            }
-            if Instant::now() >= auth_deadline {
-                anyhow::bail!("Timed out waiting for ACME authorization on {base_domain}");
-            }
-            tokio::time::sleep(Duration::from_millis(80)).await;
-        }
+        Ok(())
     }
+    .await;
 
-    // Clean up completed ACME challenges from `SPACE_ACME_CHALLENGES`
+    // Always clean up published ACME challenges from `SPACE_ACME_CHALLENGES` (on both success AND
+    // failure) so failed orders immediately trigger Route 53 `DELETE` and never leave stale state!
     for cid in &published_challenge_ids {
         let rm_proof = canonical_acme_remove_proof_bytes(cid, my_id);
         let rm_sig = bft.sign_node_proof(&rm_proof);
@@ -1186,6 +1455,7 @@ pub async fn run_single_acme_issuance_cycle_for_slot(
             })
             .await;
     }
+    authz_loop_res?;
 
     // Generate isolated P-256 TLS private key + PKCS#10 CSR and finalize order!
     let cert_kp = rcgen::KeyPair::generate()?;
@@ -1203,7 +1473,8 @@ pub async fn run_single_acme_issuance_cycle_for_slot(
         let Some(ref poll_order_url) = order_url else {
             anyhow::bail!("ACME order pending after finalize without Location URL");
         };
-        let ord_deadline = Instant::now() + Duration::from_secs(30);
+        let ord_deadline = Instant::now() + Duration::from_secs(90);
+        let mut ord_ticks = 0u32;
         loop {
             let (_, ob) = acme.signed_jws_post(poll_order_url, None).await?;
             order = serde_json::from_slice(&ob)?;
@@ -1216,7 +1487,13 @@ pub async fn run_single_acme_issuance_cycle_for_slot(
             if Instant::now() >= ord_deadline {
                 anyhow::bail!("Timed out waiting for ACME certificate issuance");
             }
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            ord_ticks = ord_ticks.saturating_add(1);
+            let sleep_dur = if ord_ticks <= 12 {
+                Duration::from_millis(80)
+            } else {
+                Duration::from_millis(750)
+            };
+            tokio::time::sleep(sleep_dur).await;
         }
     }
 
@@ -1249,8 +1526,23 @@ pub async fn run_single_acme_issuance_cycle_for_slot(
         .map(|b| b.bundle_epoch + 1)
         .unwrap_or(1);
     let issued_at_ms = current_unix_ms();
-    let validity_ms = opts.cert_validity_hint_ms.max(60_000);
-    let not_after_ms = issued_at_ms.saturating_add(validity_ms);
+    let hint_validity_ms = opts.cert_validity_hint_ms.max(60_000);
+    let hint_not_after_ms = issued_at_ms.saturating_add(hint_validity_ms);
+    let not_after_ms = match parse_x509_pem_validity_ms(&cert_chain_pem) {
+        Some((_cert_nb_ms, cert_na_ms)) if cert_na_ms > issued_at_ms => {
+            // Trust the issued X.509 leaf certificate's real cryptographic `Validity.notAfter`
+            // (so 90-day, 47-day SC-081, and 6-day Let's Encrypt profiles renew at 2/3 of their
+            // true lifetime automatically!), capping at `hint_not_after_ms` only for synthetic
+            // multi-year mock/dev CA certs (> 400 days) or explicit shorter operator ceilings.
+            let max_public_ca_horizon_ms = issued_at_ms.saturating_add(400 * 86_400_000);
+            if cert_na_ms > max_public_ca_horizon_ms {
+                hint_not_after_ms
+            } else {
+                cert_na_ms.min(hint_not_after_ms)
+            }
+        }
+        _ => hint_not_after_ms,
+    };
 
     let bundle_res = seal_tls_bundle_for_slot(
         cert_slot_id,
@@ -1404,6 +1696,42 @@ fn spawn_route53_dns01_publisher_task(
     })
 }
 
+/// Computes jittered exponential backoff after a failed ACME issuance/renewal attempt on a slot
+/// so `lsn_rx.changed()` BFT waves never trigger a retry storm against Let's Encrypt's
+/// `5 failed validations / account / hostname / hour` rate limit.
+pub fn compute_acme_backoff_delay(
+    check_interval: Duration,
+    consecutive_failures: u32,
+    node_id: u64,
+    slot_id: &str,
+) -> Duration {
+    let (base_ms, cap_ms): (u64, u64) = if check_interval >= Duration::from_secs(5) {
+        // Production: 30 s -> 1 m -> 2 m -> 4 m -> 8 m -> 15 m cap
+        (30_000, 15 * 60_000)
+    } else {
+        // Fast test harness (`check_interval < 5s`): 8x check_interval (min 800 ms), cap 30 s
+        let b = (check_interval.as_millis() as u64)
+            .saturating_mul(8)
+            .max(800);
+        (b, 30_000)
+    };
+    let shift = consecutive_failures.saturating_sub(1).min(10);
+    let scaled_ms = base_ms.saturating_mul(1u64 << shift).min(cap_ms);
+
+    // Deterministic 0..=20% jitter so multiple slots or nodes never synchronize retries
+    let mut jh = blake3::Hasher::new();
+    jh.update(b"HW_ACME_BACKOFF_JITTER_V1");
+    jh.update(&node_id.to_le_bytes());
+    jh.update(&consecutive_failures.to_le_bytes());
+    jh.update(slot_id.as_bytes());
+    let jbytes = jh.finalize();
+    let rand_u16 = u16::from_le_bytes([jbytes.as_bytes()[0], jbytes.as_bytes()[1]]) as u64;
+    let max_jitter_ms = (scaled_ms / 5).max(1);
+    let jitter_ms = rand_u16 % max_jitter_ms;
+
+    Duration::from_millis(scaled_ms.saturating_add(jitter_ms).min(cap_ms))
+}
+
 pub fn spawn_acme_daemon(
     bft: Arc<MysticetiNode>,
     opts: AcmeClusterOptions,
@@ -1429,7 +1757,10 @@ pub fn spawn_acme_daemon(
         }));
 
         let mut lsn_rx = bft.db().subscribe_applied_lsn();
-        let mut quorum_ready_instant: Option<Instant> = None;
+        let mut quorum_ready = false;
+        let mut account_cache: Option<Arc<AcmeAccountClient>> = None;
+        let mut slot_backoff: BTreeMap<String, (u32, Instant)> = BTreeMap::new();
+        let mut slot_first_due_at: BTreeMap<String, Instant> = BTreeMap::new();
 
         loop {
             let mut forced = false;
@@ -1441,10 +1772,14 @@ pub fn spawn_acme_daemon(
             if bft.is_draining() {
                 break;
             }
+            if forced {
+                // Operator-signed `POST /admin/v1/tls/renew` resets per-slot failure cooldowns immediately.
+                slot_backoff.clear();
+            }
 
-            if quorum_ready_instant.is_none() {
+            if !quorum_ready {
                 if bft.ensure_linearizable_lsn().await.is_ok() {
-                    quorum_ready_instant = Some(Instant::now());
+                    quorum_ready = true;
                 } else if !forced {
                     continue;
                 }
@@ -1507,19 +1842,24 @@ pub fn spawn_acme_daemon(
                         .all(|d| hostname_matches_cert_domains(d, &b.domains))
                 });
                 let due_since_ms = match &current_bundle {
-                    None => Some(
-                        quorum_ready_instant
-                            .map(|t| t.elapsed().as_millis() as u64)
-                            .unwrap_or(0),
-                    ),
-                    Some(_) if !domains_covered => Some(
-                        quorum_ready_instant
-                            .map(|t| t.elapsed().as_millis() as u64)
-                            .unwrap_or(0),
-                    ),
+                    None => {
+                        let first = *slot_first_due_at
+                            .entry(slot_id.clone())
+                            .or_insert_with(Instant::now);
+                        Some(first.elapsed().as_millis() as u64)
+                    }
+                    Some(_) if !domains_covered => {
+                        let first = *slot_first_due_at
+                            .entry(slot_id.clone())
+                            .or_insert_with(Instant::now);
+                        Some(first.elapsed().as_millis() as u64)
+                    }
                     Some(_) if forced => Some(u64::MAX / 2),
                     Some(b) if now_ms >= b.renew_after_ms => Some(now_ms - b.renew_after_ms),
-                    _ => None,
+                    _ => {
+                        slot_first_due_at.remove(&slot_id);
+                        None
+                    }
                 };
                 let Some(overdue_ms) = due_since_ms else {
                     continue;
@@ -1527,20 +1867,48 @@ pub fn spawn_acme_daemon(
                 if !forced && overdue_ms < required_wait_ms {
                     continue;
                 };
-                if let Err(e) = run_single_acme_issuance_cycle_for_slot(
+                if !forced {
+                    if let Some(&(_, retry_not_before)) = slot_backoff.get(&slot_id) {
+                        if Instant::now() < retry_not_before {
+                            continue;
+                        }
+                    }
+                }
+                match run_single_acme_issuance_cycle_for_slot_cached(
                     &bft,
                     &opts,
                     &slot_id,
                     &slot_domains,
                     &extra_standby_recipients,
+                    &mut account_cache,
                 )
                 .await
                 {
-                    tracing::warn!(
-                        node_id = my_id,
-                        slot = %slot_id,
-                        "ACME TLS issuance/renewal cycle failed: {e}"
-                    );
+                    Ok(_) => {
+                        slot_backoff.remove(&slot_id);
+                        slot_first_due_at.remove(&slot_id);
+                    }
+                    Err(e) => {
+                        let next_failures = slot_backoff
+                            .get(&slot_id)
+                            .map(|(n, _)| n.saturating_add(1))
+                            .unwrap_or(1);
+                        let backoff_dur = compute_acme_backoff_delay(
+                            opts.check_interval,
+                            next_failures,
+                            my_id,
+                            &slot_id,
+                        );
+                        slot_backoff
+                            .insert(slot_id.clone(), (next_failures, Instant::now() + backoff_dur));
+                        tracing::warn!(
+                            node_id = my_id,
+                            slot = %slot_id,
+                            consecutive_failures = next_failures,
+                            backoff_ms = backoff_dur.as_millis() as u64,
+                            "ACME TLS issuance/renewal cycle failed; entering exponential backoff: {e}"
+                        );
+                    }
                 }
             }
         }
@@ -1602,14 +1970,49 @@ pub fn acme_admin_router(
                     let now_ms = current_unix_ms();
                     let bundle = db.latest_cluster_tls_bundle();
                     let challenges = db.active_acme_challenges(now_ms);
-                    let (live_epoch, live_domains, live_blake3) = match resolver {
-                        Some(ref r) => (
-                            r.active_bundle_epoch(),
-                            r.active_domains(),
-                            Some(r.active_x509_blake3_hex()),
-                        ),
-                        None => (0, Vec::new(), None),
+                    let (live_epoch, live_domains, live_blake3, live_slots) = match resolver {
+                        Some(ref r) => {
+                            let slots: Vec<serde_json::Value> = r
+                                .list_loaded_slots()
+                                .into_iter()
+                                .map(|s| {
+                                    serde_json::json!({
+                                        "cert_slot_id": s.cert_slot_id,
+                                        "bundle_epoch": s.bundle_epoch,
+                                        "domains": s.domains,
+                                        "x509_blake3_hex": hex::encode(s.x509_blake3),
+                                    })
+                                })
+                                .collect();
+                            (
+                                r.active_bundle_epoch(),
+                                r.active_domains(),
+                                Some(r.active_x509_blake3_hex()),
+                                slots,
+                            )
+                        }
+                        None => (0, Vec::new(), None, Vec::new()),
                     };
+                    let mut candidate_slot_ids =
+                        vec![heartwood_storage::DEFAULT_PLATFORM_TLS_SLOT.to_string()];
+                    for app in db.list_hosted_apps() {
+                        candidate_slot_ids.push(format!("app:{}", app.app_id));
+                    }
+                    let mut persisted_slots = Vec::new();
+                    for sid in candidate_slot_ids {
+                        if let Some(b) = db.latest_tls_bundle_for_slot(&sid) {
+                            persisted_slots.push(serde_json::json!({
+                                "cert_slot_id": sid,
+                                "bundle_epoch": b.bundle_epoch,
+                                "domains": b.domains,
+                                "issued_by_node_id": b.issued_by_node_id,
+                                "issued_at_ms": b.issued_at_ms,
+                                "not_after_ms": b.not_after_ms,
+                                "renew_after_ms": b.renew_after_ms,
+                                "sealed_recipient_node_ids": b.wrapped_cert_deks.keys().copied().collect::<Vec<_>>(),
+                            }));
+                        }
+                    }
                     (
                         StatusCode::OK,
                         Json(serde_json::json!({
@@ -1617,6 +2020,7 @@ pub fn acme_admin_router(
                             "live_bundle_epoch": live_epoch,
                             "live_domains": live_domains,
                             "live_x509_blake3_hex": live_blake3,
+                            "live_slots": live_slots,
                             "persisted_bundle": bundle.map(|b| serde_json::json!({
                                 "bundle_epoch": b.bundle_epoch,
                                 "domains": b.domains,
@@ -1626,6 +2030,7 @@ pub fn acme_admin_router(
                                 "renew_after_ms": b.renew_after_ms,
                                 "sealed_recipient_node_ids": b.wrapped_cert_deks.keys().copied().collect::<Vec<_>>(),
                             })),
+                            "persisted_slots": persisted_slots,
                             "active_acme_challenges": challenges.len(),
                         })),
                     )

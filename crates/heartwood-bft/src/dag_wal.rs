@@ -1608,6 +1608,11 @@ pub struct DeployHostedAppCert {
     pub display_name: String,
     pub domains: Vec<String>,
     pub hws_source: String,
+    /// Optional primary hosted application `app_id` whose database vault (`HeartwoodDatabase`,
+    /// `BlobVault`, and `M`-of-`N` Superadmin policy) this subdomain API attaches to in RAM.
+    /// When `None` (default), deploys an isolated database vault (`data/apps/<app_id>/`).
+    #[serde(default)]
+    pub shared_vault_id: Option<String>,
     /// When `true` (default for external tenants), Platform Superadmins can never override or
     /// replace this app's `M_app`-of-`N_app` App Superadmin keys.
     #[serde(default = "default_true_bft")]
@@ -1726,6 +1731,16 @@ pub fn canonical_deploy_hosted_app_bytes(cert: &DeployHostedAppCert) -> Vec<u8> 
             h.update(&(p.len() as u32).to_le_bytes());
             h.update(p.as_bytes());
         }
+    }
+    if let Some(ref sv) = cert
+        .shared_vault_id
+        .as_ref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    {
+        h.update(b"SHARED_VAULT_V1\0");
+        h.update(&(sv.len() as u32).to_le_bytes());
+        h.update(sv.as_bytes());
     }
     h.update(&cert.expires_at_ms.to_le_bytes());
     h.finalize().as_bytes().to_vec()
@@ -1955,12 +1970,36 @@ pub fn verify_deploy_hosted_app_cert(
             reason: "DeployHostedAppCert is missing expiration or has expired".into(),
         });
     }
-    let app_sa_pks = verify_app_superadmin_specs(
-        expected_platform,
-        &app_low,
-        cert.app_superadmin_threshold,
-        &cert.app_superadmins,
-    )?;
+    let shared_vault_opt = cert
+        .shared_vault_id
+        .as_ref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    if let Some(ref sv) = shared_vault_opt {
+        if sv == &app_low {
+            return Err(ConsensusError::InvalidVertex {
+                author: 0,
+                round: 0,
+                reason: format!(
+                    "shared_vault_id '{sv}' cannot reference app_id '{app_low}' itself; use None for a primary vault"
+                ),
+            });
+        }
+    }
+    let app_sa_pks = if shared_vault_opt.is_some()
+        && cert.app_superadmins.is_empty()
+        && cert.app_superadmin_threshold == 0
+    {
+        // Secondary API attaching to an existing primary vault inherits the vault's M-of-N Superadmin policy.
+        Vec::new()
+    } else {
+        verify_app_superadmin_specs(
+            expected_platform,
+            &app_low,
+            cert.app_superadmin_threshold,
+            &cert.app_superadmins,
+        )?
+    };
     let msg = canonical_deploy_hosted_app_bytes(cert);
     let plat_signers =
         verify_multisig_bytes(platform_policy, &msg, &cert.approvals, "DeployHostedAppCert")?;

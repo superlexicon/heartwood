@@ -37,7 +37,7 @@ hwood superadmin-sign-pop \
 # Outputs: superadmin-1:<64-hex-ed25519-pubkey>:<128-hex-pop-sig>
 ```
 
-### Step 2.2 — Seal `cluster_genesis.json` & Per-Node Isolated Key Material
+### Step 2.2 — Seal `cluster_genesis.json`, Real Multi-VM Roster, `0600` Secrets & Hardened `systemd` Units
 
 ```bash
 hwood init \
@@ -49,12 +49,13 @@ hwood init \
   --superadmin-key "superadmin-1:<ALICE_PUB_HEX>:<ALICE_POP_SIG_HEX>" \
   --superadmin-key "superadmin-2:<BOB_PUB_HEX>:<BOB_POP_SIG_HEX>" \
   --superadmin-key "superadmin-3:<CAROL_PUB_HEX>:<CAROL_POP_SIG_HEX>" \
-  --provider aws \
-  --provider gcp \
-  --provider azure \
-  --provider hetzner \
-  --provider oci \
-  --http-port 18080 \
+  --peer "1,aws,10.10.1.10:19080,https://node1.apps.yourdomain.com:443" \
+  --peer "2,gcp,10.20.1.10:19080,https://node2.apps.yourdomain.com:443" \
+  --peer "3,azure,10.30.1.10:19080,https://node3.apps.yourdomain.com:443" \
+  --peer "4,hetzner,10.40.1.10:19080,https://node4.apps.yourdomain.com:443" \
+  --peer "5,oci,10.50.1.10:19080,https://node5.apps.yourdomain.com:443" \
+  --standby-node-id 101 \
+  --http-port 443 \
   --mesh-port 19080 \
   --cors-origin "https://app.yourdomain.com" \
   --rate-limit-rps 500 \
@@ -64,17 +65,43 @@ hwood init \
   --out-dir ./genesis-bundle
 ```
 
-### Step 2.3 — Least-Privilege Artifact Distribution Per Validator
+`hwood init` automatically embeds each validator's real DNS hostname & WireGuard/VPC IP into `node_<i>.crt` X.509 SANs, generates a `0600` `platform_secret.key` alongside per-node `0600` `node_<i>_ed25519.key` and `node_<i>_disk.key`, and emits hardened `systemd/heartwood-validator@.service` and `systemd/heartwood-standby@.service` unit templates (`KillSignal=SIGTERM`, `LimitCORE=0`, `LimitMEMLOCK=infinity`, `NoNewPrivileges=yes`, `ProtectSystem=strict`).
 
-**Never copy all node keys onto every server.** Distribute strictly isolated `0600` credentials to each validator `i` (`1..=5`):
+### Step 2.3 — Least-Privilege Artifact Distribution & `hwood serve` Validator Daemon
+
+**Never copy all node keys onto every server.** Distribute strictly isolated `0600` credentials to each validator `i` (`1..=5`) and enable `heartwood-validator@<i>.service`:
 
 | Generated File | Copy To | Sensitivity & Purpose |
 | :--- | :--- | :--- |
 | `cluster_genesis.json` & `cluster_roster.json` | All 5 validators + client build pipeline | **Public / Tamper-Evident (`genesis_blake3_hex`)**: Pins validator `Ed25519` roster and `M`-of-`N` superadmin `Ed25519` public keys. |
-| `ca.pem` | All 5 validators + client bundle | **Public Root CA**: Anchors SPIFFE mTLS peer verification and HTTPS TLS 1.3 pinning. |
+| `ca.crt` | All 5 validators + client bundle | **Public Root CA**: Anchors SPIFFE mTLS peer verification and bootstrap TLS 1.3 pinning. |
+| `offline_root_ca.key` | **Air-Gapped Vault ONLY (`0600`, NEVER copy to validators)** | Offline Root CA private key for Day-2 `hwood issue-node-cert` / `hwood issue-admin-cert` expansion & rotation. |
+| `platform_secret.key` | All 5 validators + standby hosts (`0600`) | Cluster-scoped PFS ticket & edge-shield HMAC secret (`--platform-secret-file`). |
 | `node_<i>.crt` & `node_<i>.key` | **Validator `i` ONLY** (`0600`) | SPIFFE X.509 certificate (`spiffe://heartwood-prod/node/<i>`) & TLS private key. |
 | `node_<i>_ed25519.key` | **Validator `i` ONLY** (`0600`) | Validator `i`'s isolated `Mysticeti-BFT` DAG & PFS handshake signing key. |
-| `node_<i>_disk.key` | **Validator `i` KMS/RAM tmpfs ONLY** (`0600`) | Validator `i`'s isolated 32-byte `ChaCha20-Poly1305` DEK for `.hwd`, `redo.wal`, `checkpoint.manifest`, `dag.wal`, and `BlobVault` `.chk` files. |
+| `node_<i>_disk.key` | **Validator `i` KMS/RAM tmpfs ONLY** (`0600`) | Validator `i`'s isolated 32-byte `ChaCha20-Poly1305` DEK for `.hwd`, `redo.wal`, `checkpoint.manifest`, `dag.wal`, `.hwsec`, and `BlobVault` `.chk` files. |
+
+```bash
+# Run directly or via generated systemd/heartwood-validator@1.service:
+hwood serve \
+  --node-id 1 \
+  --genesis /etc/heartwood/cluster_genesis.json \
+  --data-dir /var/lib/heartwood/node-1 \
+  --ca-cert-pem /etc/heartwood/ca.crt \
+  --node-cert-pem /etc/heartwood/node_1.crt \
+  --node-key-pem /etc/heartwood/node_1.key \
+  --ed25519-key-file /etc/heartwood/node_1_ed25519.key \
+  --disk-key-file /etc/heartwood/node_1_disk.key \
+  --platform-secret-file /etc/heartwood/platform_secret.key \
+  --acme-domain "*.apps.yourdomain.com" \
+  --acme-domain "apps.yourdomain.com" \
+  --acme-email "secops@yourdomain.com" \
+  --route53-zone-id "Z_ACME_ONLY" \
+  --route53-cname-fqdn "_acme-challenge.acme-zone.yourdomain.com" \
+  --drain-grace-ms 2000
+```
+
+On `SIGTERM` (`systemctl restart heartwood-validator@1`) or `SIGINT`, `hwood serve` immediately advertises `x-hw-node-draining: 1` (and `503` on `/readyz`) for `--drain-grace-ms` while keeping consensus and active connections alive so P2C clients steer to the `N - 1` healthy peers with zero dropped requests, then drains Mysticeti waves and flushes `.hwd` checkpoints across both the Platform DB and every hosted application vault.
 
 ---
 
@@ -100,11 +127,44 @@ hwood init \
 - **Emergency Containment:** `1`-of-Admin `POST /admin/v1/accounts/freeze` (`freeze: true`); `M`-of-`N` superadmin `freeze: false` or `POST /admin/v1/rbac/admins/revoke`.
 - **Online DEK Rotation:** `M`-of-`N` `RotateNodeDekCert` submitted to `POST /admin/v1/storage/rotate-dek` on each target validator.
 - **Live `0`-RPO Compensating Rollback:** `POST /admin/v1/rollback/dry-run` followed by `M`-of-`N` `RollbackCert` on `POST /admin/v1/rollback/execute` (restores live state to `target_lsn` while preserving WORM `<table>_history`).
-- **Offline Forensic Point-in-Time Reconstruction & Merkle Backups:**
+- **Turnkey Direct & Air-Gapped `M`-of-`N` Governance CLI (`hwood gov` & `hwood app`):**
   ```bash
-  hwood export-as-of --data-dir /var/lib/heartwood/node-1 --lsn 4200 --disk-key-hex <DEK> --out ./forensic-snap
-  hwood backup create --data-dir /var/lib/heartwood/node-1 --disk-key-hex <DEK> --out ./backup
+  # Air-gapped 2-of-3 multi-app deployment ceremony (keys never touch the same machine):
+  hwood app deploy --genesis cluster_genesis.json --new-app-id fintech_pay \
+    --domain pay.apps.yourdomain.com --hws-file ./fintech_pay.hws \
+    --app-superadmin "sa1:<PUB1>:<POP1>" --app-superadmin "sa2:<PUB2>:<POP2>" \
+    --signer-key ./alice_sa1.key --emit-cert-only --cert-out step1.json
+  hwood app deploy --genesis cluster_genesis.json --append-cert-file step1.json \
+    --signer-key ./bob_sa2.key --emit-cert-only --cert-out step2.json
+  hwood app deploy --genesis cluster_genesis.json --submit-cert-file step2.json
+
+  # Atomic BLAKE3 static web + Rust WASM bundle release (`apps/heartwood_flutter_app/web/build_wasm.sh`):
+  hwood app publish-static --genesis cluster_genesis.json --app-id fintech_pay \
+    --dir ./build/web --release-epoch 1 --signer-key ./app_sa1.key --signer-key ./app_sa2.key
+
+  # Online zero-downtime validator disk DEK rotation across Platform + all Hosted Vaults:
+  hwood gov rotate-dek --genesis cluster_genesis.json --node-id 1 \
+    --new-disk-key-file /etc/heartwood/node_1_disk_v2.key \
+    --signer-key ./alice_sa1.key --signer-key ./bob_sa2.key
+  ```
+- **Multi-Vault Offline Forensic Point-in-Time Reconstruction & Merkle Backups:**
+  ```bash
+  # Export Platform DB or a specific hosted app vault (auto-deriving HW_APP_VAULT_SUB_DEK_V1):
+  hwood export-as-of --data-dir /var/lib/heartwood/node-1 --node-id 1 \
+    --disk-key-file /etc/heartwood/node_1_disk.key --app-id fintech_pay --lsn 4200 --out ./forensic-snap
+
+  # Full multi-vault Merkle + CRC32 backup, verification & cross-node cold disaster-recovery restore:
+  hwood backup create --data-dir /var/lib/heartwood/node-1 --node-id 1 \
+    --disk-key-file /etc/heartwood/node_1_disk.key --out ./backup
   hwood backup verify --backup-dir ./backup
+  hwood backup restore --backup-dir ./backup --out-data-dir /var/lib/heartwood/node-2 \
+    --node-id 2 --disk-key-file /etc/heartwood/node_2_disk.key \
+    --source-node-id 1 --source-disk-key-file /etc/heartwood/node_1_disk.key
+
+  # Day-2 offline SPIFFE mTLS node/standby certificate issuance from air-gapped Root CA:
+  hwood issue-node-cert --platform heartwood-prod --ca-cert-pem ./ca.crt \
+    --ca-key-pem ./offline_root_ca.key --node-id 102 \
+    --san rep102.apps.yourdomain.com --san 10.20.1.99 --out-dir ./node-102-bundle
   ```
 
 ---
@@ -157,18 +217,26 @@ Heartwood eliminates external `certbot` cron jobs, Caddy/Nginx reverse proxies, 
 
 A single 5-node Heartwood cluster can natively host **multiple independent `.hws` products, API servers, isolated B+Tree vaults, custom SSL domains, and static web/WASM frontends** on port `443`—eliminating NGINX/Traefik/Envoy reverse proxies, S3/CloudFront frontend buckets, and duplicate 5-VM clusters per application:
 
-1. **Zero-Interrelation Per-App Vaults (`data/apps/<app_id>/`) & Surgical Per-App Rollback:**
-   - Every hosted application owns an isolated `HeartwoodDatabase` (`app_lsn`, `Catalog`, WORM `<table>_history`, `SPACE_ROLLBACK_AUDIT`, `SPACE_DECRYPTION_AUDIT`) encrypted under a domain-separated per-app sub-DEK (`HW_APP_VAULT_SUB_DEK_V1` derived from each validator's `mlock` DEK).
-   - Cross-app database coupling is prohibited by design (`1 app_id = 1 self-contained product`). Rolling back `fintech_pay` to `target_lsn` rewinds **only** `fintech_pay` (`0 ms` impact on sibling apps, bounded by `online_rollback_max_events = 50,000`), and `RetireAndZeroWipe` cryptographically zero-overwrites `data/apps/<app_id>/` across all `5 + K` nodes for instant GDPR erasure.
+1. **Zero-Interrelation Per-App Vaults (`data/apps/<app_id>/`), Per-Vault `BlobVault` Isolation & Surgical Per-App Rollback:**
+   - Every primary hosted application owns an isolated `HeartwoodDatabase` (`app_lsn`, `Catalog`, WORM `<table>_history`, `SPACE_ROLLBACK_AUDIT`, `SPACE_DECRYPTION_AUDIT`) **and** a physically isolated per-vault `BlobVault` (`data/apps/<app_id>/blob_chunks/`, routed over SPIFFE mTLS via `ScopedPeerChunkMesh`), encrypted under a domain-separated per-app sub-DEK (`HW_APP_VAULT_SUB_DEK_V1` derived from each validator's `mlock` DEK).
+   - Cross-vault database coupling and cross-vault `/blobs` reads are impossible by design (`404 Not Found` on cross-vault blob IDs). Online `POST /admin/v1/storage/rotate-dek` atomically re-encrypts the Platform DB, every hosted vault's `.hwd` pages & `redo.wal`, **and** every vault's `.chk` blob chunks.
+   - Rolling back `fintech_pay` to `target_lsn` rewinds **only** `fintech_pay` (`0 ms` impact on sibling vaults, bounded by `online_rollback_max_events = 50,000`), and `RetireAndZeroWipe` cryptographically zero-overwrites `data/apps/<app_id>/` (including `blob_chunks/*.chk`) across all `5 + K` nodes for instant GDPR erasure.
    - Awakened Elastic Edge-Replicas automatically hydrate all hosted app vaults via `(f + 1)`-verified virtual-space (`(app_slot_id << 20) | local_space_id`) BFT snapshot chunks.
-2. **In-Process `:443` `SNI` + `Host` Virtual-Host Router (Zero Generic Proxy Loop):**
+2. **Opt-In Shared-Vault Subdomain APIs (`shared_vault_id: Some("<primary_app_id>")`):**
+   - For a single product serving multiple subdomain APIs (`pay.apps.yourdomain.com`, `partner-pay.apps.yourdomain.com`, `ops-pay.apps.yourdomain.com`) that must share one live database without disrupting the cluster during individual API deployments, set `shared_vault_id: Some("fintech_pay")` in `DeployHostedAppCert`:
+     - **Rule 1 (`app_id`-Scoped Endpoint, Quota & CORS Isolation):** Multiple subdomain APIs attach in RAM to the primary vault's `HeartwoodDatabase`, `BlobVault`, and realtime `SSE` event bus (zero TCP/IPC hops!), while each subdomain router executes **only** the endpoints compiled in its own `.hws` schema (`named_signed_executors` keyed by `app_id`), with independent `max_rps_quota` and `allowed_cors_origins`.
+     - **Rule 2 (Additive-Only Schema & Security Attribute Firewall):** Shared-vault deployments and upgrades forbid mutating existing SQL column types or stripping/weakening `@e2ee(decrypt_by)`, `@redacted`, or `@internal` protections declared by any sibling API; new nullable/defaulted columns auto-apply additive `ALTER TABLE ... ADD COLUMN`.
+     - **Rule 3 (Independent `0 ms` Per-API Code Upgrades vs. Per-Vault Data Lifecycle):** `UpgradeHostedAppSchemaCert` hot-swaps only that subdomain API's router/executor (`0 ms` interruption to sibling subdomains); `RollbackCert` rewinds the shared vault; `RetireAndZeroWipe` blocks retiring a primary vault while secondary APIs remain attached, and retiring a secondary API detaches only its subdomain router without wiping the shared vault.
+     - **Rule 4 (Vault-Unified `M`-of-`N` Superadmin Governance):** Attached APIs inherit (`app_superadmin_threshold: 0, app_superadmins: []`) or match the primary vault's `M`-of-`N` Superadmin policy.
+3. **In-Process `:443` `SNI` + `Host` + `x-hw-app-id` Virtual-Host Router (Zero URL Collapse Across Multi-VM P2C):**
    - **Smart Multi-Slot SNI ACME SSL:** Subdomains covered by the platform wildcard (`pay.apps.yourdomain.com` under `*.apps.yourdomain.com`) reuse the `_platform` wildcard certificate with **`0` extra ACME orders** (respecting Let's Encrypt rate limits). Custom external domains (`clinic.partner.org`) automatically receive dedicated `slot = "app:<app_id>"` WebPKI certificates via port-`443` `TLS-ALPN-01` or Route 53 `DNS-01`.
+   - **Multi-VM `:443` & Browser WASM P2C Compatibility:** `PfsClusterTransport` preserves distinct `:443` node URLs (`https://54.1.2.3:443`, `https://node1.apps.yourdomain.com`) via cached per-node SNI/Host clients (`per_node_vhost_clients`) so multi-cloud endpoints never collapse into a single hostname, and supports `.with_app_id("<app_id>")` (`x-hw-app-id` sealed into `SessionTicketPayload.app_scope`) so Browser WASM and native clients can P2C load-balance directly across `node1..node5.apps.yourdomain.com` and awakened Elastic Replicas with zero DNS overrides.
    - **Domain-Fronting & Cross-App Replay Immunity:** Connections where `Host` (`:authority`) falls outside the TLS connection's negotiated `SNI` certificate SANs fail closed with RFC 9110 **`421 Misdirected Request`**, and `SessionTicketPayload.app_scope` blocks cross-app PFS session-ticket replay (`401`).
-3. **Three-Tier Cryptographic Governance (`Platform` vs. `Per-App Superadmin` vs. `Per-App Sub-Admin`):**
+4. **Three-Tier Cryptographic Governance (`Platform` vs. `Per-App Superadmin` vs. `Per-App Sub-Admin`):**
    - **Tier 1 — Platform Superadmins (`M_plat`-of-`N_plat`):** Provision and manage hosted apps (`GET /platform/v1/apps`, `POST /platform/v1/apps/deploy` with `DeployHostedAppCert`, `POST /platform/v1/apps/lifecycle` for `Suspend`, `Resume`, `UpdateQuotaAndDomains`, `RetireAndZeroWipe`, and `RecoverAppSuperadmins`—which fails closed with `403` when `sovereign_governance: true`), validator DEK rotation, and global CIDR defenses. Hold **zero** `@e2ee` decryption keys for any hosted app.
    - **Tier 2 — Per-App Superadmins (`M_app`-of-`N_app`, independent per app with `"app:<app_id>:"` nonce domain separation):** Authorize surgical per-app `RollbackCert`s, live zero-downtime `.hws` schema upgrades (`POST /admin/v1/app/schema/upgrade`), atomic static web/WASM bundle releases (`POST /admin/v1/app/static/publish`), and per-app role/admin PKI; blocked (`403`) from Tier-1 host/cluster primitives.
    - **Tier 3 — Per-App Operational Sub-Admins (`1`-of-Authorized):** Operate app-scoped `.hws` admin endpoints, `GET /admin/v1/app/status`, `/blobs` asset uploads, and circuit-breaker-guarded `@e2ee` decryption grants within their single app.
-4. **Same-Origin `BLAKE3`-Verified Static Web / Flutter WASM Hosting:**
+5. **Same-Origin `BLAKE3`-Verified Static Web / Flutter WASM Hosting:**
    - Upload frontend assets (`/index.html`, `.js`, `.wasm`) to `BlobVault` and atomically publish a `StaticWebBundleManifest` (`POST /admin/v1/app/static/publish`).
    - Every `5 + K` node serves `GET`/`HEAD` static assets from the exact same `https://app.yourdomain.com` origin (zero CORS preflights!) with end-to-end `BLAKE3` verification (`x-hw-asset-blake3`), `ETag` / `304 Not Modified`, `Cache-Control: immutable`, strict `Content-Security-Policy`, and SPA fallback routing—while `/api/*`, `/auth/*`, `/admin/*`, `/realtime/*`, and `/blobs/*` remain 100% locked behind `AllOrNothing` `X25519` PFS encryption (`403` on plaintext probes).
 
@@ -190,8 +258,8 @@ External backend workers, BI/analytics pipelines, DMZ webhook receivers, and ban
 3. **`M`-of-`N` Onboarding, Live Freeze & Revocation (`1` BFT Wave):**
    - **Provision Roles & Services (`M`-of-`N` Superadmins):** `POST /admin/v1/rbac/service-roles/upsert` (`UpsertServiceRoleCert`), `POST /admin/v1/rbac/services/upsert` (`UpsertServiceAccountCert` with `HW_SERVICE_ACCOUNT_POP_V1\0` key-possession proof), `GET /admin/v1/rbac/service-roles`, and `GET /admin/v1/rbac/services`.
    - **Instant Containment & Key Rotation:** `1`-of-Superadmin `POST /admin/v1/accounts/freeze` (`principal_id: "<service_id>"`) or `M`-of-`N` `POST /admin/v1/rbac/services/revoke` (`RevokeServiceAccountCert`) immediately terminates live `/service/v1/changes/sse` streams and blocks all queries, mutations, and blob access cluster-wide.
-4. **Pure-Rust `HeartwoodServiceClient` SDK (`crates/heartwood-sdk`):**
-   - Connects directly to port `443` (or virtual-hosted `https://pay.apps.yourdomain.com:443`), auto-discovers awakened Elastic Edge-Replicas via `x-hw-topology-epoch` (`4-of-5` `AutoscaleLeaseCert` offline verification), steers `POST /service/v1/sql/query` analytical reads onto low-load Elastic Replicas via **Power-of-Two-Choices (P2C)** while threading `x-hw-min-lsn` causal consistency, invokes typed `.hws` `auth: service(...)` mutations, streams durable `_stream_acks`-checkpointed PFS-encrypted `SSE` changefeeds, uploads/downloads `Ed25519`-authenticated `/blobs`, and executes local zeroizing `@e2ee` column decryption.
+4. **Pure-Rust `HeartwoodServiceClient` SDK (`crates/heartwood-sdk`) & Hot-Path Execution Architecture:**
+   - Connects directly to port `443` via `.with_virtual_host_domain("pay.apps.yourdomain.com")` or `.with_app_id("fintech_pay")`, auto-discovers awakened Elastic Edge-Replicas via `x-hw-topology-epoch` (`4-of-5` `AutoscaleLeaseCert` offline verification), steers `POST /service/v1/sql/query` analytical reads (executed on Tokio's dedicated `spawn_blocking` pool with automatic AST `LIMIT (max_rows + 1)` pushdown) onto low-load Elastic Replicas via **Power-of-Two-Choices (P2C)** while threading `x-hw-min-lsn` causal consistency, invokes typed `.hws` `auth: service(...)` mutations, streams durable `_stream_acks`-checkpointed PFS-encrypted `SSE` changefeeds, streams `Ed25519`-authenticated `/blobs` in bounded `<= 2 MiB` HTTP `Range` slices, and executes local zeroizing `@e2ee` column decryption—backed on the validator side by volatile RAM `BLAKE3` PFS session-ticket caching (`~150 ns`) and `O(1)` epoch-invalidated RBAC role caches.
 
 
 

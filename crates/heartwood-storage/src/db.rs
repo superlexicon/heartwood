@@ -1024,6 +1024,10 @@ pub trait HostedAppVaultBridge: Send + Sync {
         sync_wal: bool,
     ) -> Result<CmdOutcome, CmdOutcome>;
 
+    fn preverify_scoped_app_cmd(&self, _app_id: &str, _payload: &CmdPayload) {}
+
+    fn rotate_hosted_vault_deks(&self, new_base_dek: [u8; 32]) -> Result<(), HeartwoodDbError>;
+
     fn record_wave_checkpoint(&self, platform_lsn: u64);
 
     fn append_hosted_vaults_to_manifest(
@@ -1060,9 +1064,13 @@ pub struct HeartwoodDatabase {
     nosql_event_ttl_ms: Arc<AtomicU64>,
     online_rollback_max_events: Arc<AtomicU64>,
     signed_executor: Arc<RwLock<Option<Arc<dyn SignedEndpointExecutor>>>>,
+    named_signed_executors: Arc<RwLock<BTreeMap<String, Arc<dyn SignedEndpointExecutor>>>>,
     rollback_verifier: Arc<RwLock<Option<Arc<dyn RollbackCertVerifier>>>>,
     hosted_app_bridge: Arc<RwLock<Option<Arc<dyn HostedAppVaultBridge>>>>,
     importing_snapshot: Arc<AtomicBool>,
+    role_cache_epoch: Arc<AtomicU64>,
+    cached_admin_roles: Arc<RwLock<Option<(u64, Arc<BTreeMap<String, AdminRoleRecord>>)>>>,
+    cached_service_roles: Arc<RwLock<Option<(u64, Arc<BTreeMap<String, ServiceRoleRecord>>)>>>,
     /// Bounded cache of `BLAKE3` digests of `SignedEndpointCall`s already cryptographically verified
     /// once (either at HTTP ingress on Node 1 or upon `DagVertex` receipt on peers 2–5), avoiding
     /// redundant double `Ed25519` curve verification inside `apply_lock`.
@@ -1136,9 +1144,13 @@ impl HeartwoodDatabase {
                 DEFAULT_ONLINE_ROLLBACK_MAX_EVENTS,
             )),
             signed_executor: Arc::new(RwLock::new(None)),
+            named_signed_executors: Arc::new(RwLock::new(BTreeMap::new())),
             rollback_verifier: Arc::new(RwLock::new(None)),
             hosted_app_bridge: Arc::new(RwLock::new(None)),
             importing_snapshot: Arc::new(AtomicBool::new(false)),
+            role_cache_epoch: Arc::new(AtomicU64::new(1)),
+            cached_admin_roles: Arc::new(RwLock::new(None)),
+            cached_service_roles: Arc::new(RwLock::new(None)),
             preverified_sig_digests: Arc::new(Mutex::new(HashSet::new())),
             read_nonce_replay: Arc::new(Mutex::new(HashMap::new())),
         })
@@ -1440,11 +1452,42 @@ impl HeartwoodDatabase {
         out
     }
 
-    pub fn list_admin_roles(&self) -> Result<Vec<AdminRoleRecord>, HeartwoodDbError> {
+    pub fn invalidate_role_caches(&self) {
+        self.role_cache_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Hot-path $O(1)$ (`~5 ns` `Arc::clone`) accessor for `SPACE_ADMIN_ROLES`, avoiding repeated
+    /// B+Tree range scans and `bincode::deserialize` allocations on signed admin requests!
+    pub fn cached_admin_roles(&self) -> Arc<BTreeMap<String, AdminRoleRecord>> {
+        let ep = self.role_cache_epoch.load(Ordering::Acquire);
+        if let Some((cached_ep, ref arc_map)) = *self.cached_admin_roles.read() {
+            if cached_ep == ep {
+                return Arc::clone(arc_map);
+            }
+        }
         let snap = self.storage.latest_snapshot();
-        Ok(Self::read_all_admin_roles_on(&*snap, None)
-            .into_values()
-            .collect())
+        let fresh = Arc::new(Self::read_all_admin_roles_on(&*snap, None));
+        *self.cached_admin_roles.write() = Some((ep, Arc::clone(&fresh)));
+        fresh
+    }
+
+    /// Hot-path $O(1)$ (`~5 ns` `Arc::clone`) accessor for `SPACE_SERVICE_ROLES`, avoiding repeated
+    /// B+Tree range scans and `bincode::deserialize` allocations on high-RPS Side-App requests!
+    pub fn cached_service_roles(&self) -> Arc<BTreeMap<String, ServiceRoleRecord>> {
+        let ep = self.role_cache_epoch.load(Ordering::Acquire);
+        if let Some((cached_ep, ref arc_map)) = *self.cached_service_roles.read() {
+            if cached_ep == ep {
+                return Arc::clone(arc_map);
+            }
+        }
+        let snap = self.storage.latest_snapshot();
+        let fresh = Arc::new(Self::read_all_service_roles_on(&*snap, None));
+        *self.cached_service_roles.write() = Some((ep, Arc::clone(&fresh)));
+        fresh
+    }
+
+    pub fn list_admin_roles(&self) -> Result<Vec<AdminRoleRecord>, HeartwoodDbError> {
+        Ok(self.cached_admin_roles().values().cloned().collect())
     }
 
     pub fn read_all_admin_accounts_on(
@@ -1487,10 +1530,7 @@ impl HeartwoodDatabase {
     }
 
     pub fn list_service_roles(&self) -> Result<Vec<ServiceRoleRecord>, HeartwoodDbError> {
-        let snap = self.storage.latest_snapshot();
-        Ok(Self::read_all_service_roles_on(&*snap, None)
-            .into_values()
-            .collect())
+        Ok(self.cached_service_roles().values().cloned().collect())
     }
 
     pub fn read_all_service_accounts_on(
@@ -1715,7 +1755,36 @@ impl HeartwoodDatabase {
         *self.signed_executor.write() = Some(executor);
     }
 
+    pub fn set_named_signed_endpoint_executor(
+        &self,
+        app_id: &str,
+        executor: Arc<dyn SignedEndpointExecutor>,
+    ) {
+        self.named_signed_executors
+            .write()
+            .insert(app_id.trim().to_ascii_lowercase(), executor);
+    }
+
+    pub fn remove_named_signed_endpoint_executor(&self, app_id: &str) {
+        self.named_signed_executors
+            .write()
+            .remove(&app_id.trim().to_ascii_lowercase());
+    }
+
     pub fn signed_endpoint_executor(&self) -> Option<Arc<dyn SignedEndpointExecutor>> {
+        self.signed_executor.read().clone()
+    }
+
+    pub fn signed_endpoint_executor_for_app(
+        &self,
+        app_id: Option<&str>,
+    ) -> Option<Arc<dyn SignedEndpointExecutor>> {
+        if let Some(aid) = app_id {
+            let low = aid.trim().to_ascii_lowercase();
+            if let Some(exec) = self.named_signed_executors.read().get(&low).cloned() {
+                return Some(exec);
+            }
+        }
         self.signed_executor.read().clone()
     }
 
@@ -1807,6 +1876,25 @@ impl HeartwoodDatabase {
     /// Runs off-lock `Ed25519` pre-verification for any `SignedEndpointCall` in a remote `DagVertex`.
     /// Records verified digests so `apply_lock` skips redundant second curve verification!
     pub fn preverify_remote_signed_cmd(&self, payload: &CmdPayload) {
+        self.preverify_remote_signed_cmd_for_app(None, payload);
+    }
+
+    pub fn preverify_remote_signed_cmd_for_app(
+        &self,
+        app_id: Option<&str>,
+        payload: &CmdPayload,
+    ) {
+        if let CmdPayload::ScopedAppCommand {
+            app_id: target_app,
+            inner_payload,
+            ..
+        } = payload
+        {
+            if let Some(bridge) = self.hosted_app_bridge() {
+                bridge.preverify_scoped_app_cmd(target_app, inner_payload);
+            }
+            return;
+        }
         let CmdPayload::SignedEndpointCall {
             endpoint_id,
             principal_id,
@@ -1820,7 +1908,7 @@ impl HeartwoodDatabase {
         else {
             return;
         };
-        let Some(exec) = self.signed_endpoint_executor() else {
+        let Some(exec) = self.signed_endpoint_executor_for_app(app_id) else {
             return;
         };
         let cat = Arc::clone(&self.catalog.read());
@@ -2041,6 +2129,50 @@ impl HeartwoodDatabase {
         Ok((snap.lsn, rs))
     }
 
+    /// Executes an AST-verified read-only `SelectStmt` on Tokio's dedicated blocking thread pool
+    /// (`tokio::task::spawn_blocking`) with automatic `LIMIT (max_rows + 1)` AST pushdown and
+    /// pre-JSON row truncation, preventing analytical `JOIN`/`GROUP BY` scans from stalling
+    /// async HTTP/2 + Mysticeti BFT reactor threads.
+    pub async fn query_select_stmt_bounded_blocking(
+        &self,
+        mut sel: heartwood_sql::ast::SelectStmt,
+        params: SqlParams,
+        max_rows: usize,
+    ) -> Result<(u64, Vec<String>, Vec<serde_json::Value>, bool), HeartwoodDbError> {
+        let cap_plus_one = (max_rows.saturating_add(1)) as i64;
+        match sel.limit {
+            None => {
+                sel.limit = Some(heartwood_sql::ast::Expr::Int(cap_plus_one));
+            }
+            Some(heartwood_sql::ast::Expr::Int(n)) if n > cap_plus_one => {
+                sel.limit = Some(heartwood_sql::ast::Expr::Int(cap_plus_one));
+            }
+            _ => {}
+        }
+        let db = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let snap = db.storage.latest_snapshot();
+            let catalog = Arc::clone(&db.catalog.read());
+            let mut rs = db.sql_exec.exec_select_with_extra_rows(
+                &*snap,
+                None,
+                &catalog,
+                &sel,
+                &params,
+                snap.hlc_ts,
+                None,
+            )?;
+            let truncated = rs.rows.len() > max_rows;
+            if truncated {
+                rs.rows.truncate(max_rows);
+            }
+            let json_rows = rs.to_json_rows();
+            Ok((snap.lsn, rs.columns, json_rows, truncated))
+        })
+        .await
+        .map_err(|e| HeartwoodDbError::Serialization(format!("Blocking SQL worker panicked: {e}")))?
+    }
+
     /// Returns `(matched_segments, total_segments)` after applying `entity_bloom_256` and HLC/LSN zone-map pruning.
     pub fn explain_archive_pruning(
         &self,
@@ -2206,6 +2338,17 @@ impl HeartwoodDatabase {
         commands: &[StateMachineCmd],
         sync_wal: bool,
     ) -> Result<Vec<CmdOutcome>, HeartwoodDbError> {
+        self.apply_committed_batch_with_sync_for_app(None, lsn, hlc_ts, commands, sync_wal)
+    }
+
+    pub fn apply_committed_batch_with_sync_for_app(
+        &self,
+        scoped_app_id: Option<&str>,
+        lsn: u64,
+        hlc_ts: u64,
+        commands: &[StateMachineCmd],
+        sync_wal: bool,
+    ) -> Result<Vec<CmdOutcome>, HeartwoodDbError> {
         if lsn <= self.storage.last_applied_lsn() {
             let snap = self.storage.latest_snapshot();
             let mut cached_out = Vec::with_capacity(commands.len());
@@ -2270,6 +2413,7 @@ impl HeartwoodDatabase {
             let saved_seq = event_seq;
 
             let exec_res = self.apply_single_cmd(
+                scoped_app_id,
                 lsn,
                 hlc_ts,
                 sync_wal,
@@ -2352,6 +2496,21 @@ impl HeartwoodDatabase {
             .commit_overlay_with_sync(lsn, hlc_ts, overlay, sync_wal)?;
         if catalog_mutated {
             *self.catalog.write() = working_catalog;
+        }
+        if commands.iter().any(|c| {
+            matches!(
+                c.payload,
+                CmdPayload::UpsertAdminRole { .. }
+                    | CmdPayload::UpsertAdminAccount { .. }
+                    | CmdPayload::RevokeAdminAccount { .. }
+                    | CmdPayload::UpsertServiceRole { .. }
+                    | CmdPayload::UpsertServiceAccount { .. }
+                    | CmdPayload::RevokeServiceAccount { .. }
+                    | CmdPayload::RotateSuperadmins { .. }
+                    | CmdPayload::RollbackToLsn { .. }
+            )
+        }) {
+            self.invalidate_role_caches();
         }
 
         for (manifest, retain_until) in committed_blob_pins {
@@ -2761,6 +2920,7 @@ impl HeartwoodDatabase {
             verifier.sync_active_security_threats(active);
         }
 
+        self.invalidate_role_caches();
         let _ = self.lsn_tx.send(lsn);
         Ok(lsn)
     }
@@ -3390,6 +3550,7 @@ impl HeartwoodDatabase {
             bridge.record_wave_checkpoint(lsn);
         }
 
+        self.invalidate_role_caches();
         let _ = self.lsn_tx.send(lsn);
         Ok(lsn)
     }
@@ -3397,6 +3558,7 @@ impl HeartwoodDatabase {
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn apply_single_cmd(
         &self,
+        scoped_app_id: Option<&str>,
         lsn: u64,
         hlc_ts: u64,
         sync_wal: bool,
@@ -3648,7 +3810,7 @@ impl HeartwoodDatabase {
                 client_sig,
                 pfs_session_id,
             } => {
-                let Some(exec) = self.signed_endpoint_executor() else {
+                let Some(exec) = self.signed_endpoint_executor_for_app(scoped_app_id) else {
                     return Err(CmdOutcome::Rejected {
                         code: RejectCode::SchemaOrParseError,
                         message: "No .hws signed endpoint executor registered on this node".into(),

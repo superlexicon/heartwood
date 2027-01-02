@@ -260,7 +260,7 @@ Backend workers, BI/analytics readers, DMZ webhook receivers, and settlement dae
 use heartwood_sdk::{HeartwoodServiceClient, HttpMethod, ServiceClientConfig, ServiceIdentity};
 
 let cfg = ServiceClientConfig::new("prod-platform", core_https_urls, pinned_roster_hex)
-    .with_virtual_host_domain("pay.apps.yourdomain.com")
+    .with_virtual_host_domain("pay.apps.yourdomain.com") // or `.with_app_id("fintech_pay")` on per-node wildcard URLs
     .with_consumer_group("settlement-workers-v1");
 let ident = ServiceIdentity::from_seeds("settlement-svc", ed25519_seed32, Some(x25519_seed32));
 let client = HeartwoodServiceClient::connect(cfg, ident).await?;

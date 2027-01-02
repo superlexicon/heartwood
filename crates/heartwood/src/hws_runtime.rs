@@ -177,8 +177,19 @@ impl HwsRuntime {
             live_superadmin_policy,
             allow_key_reset,
         });
-        rt.db
-            .set_signed_endpoint_executor(Arc::clone(&rt) as Arc<dyn SignedEndpointExecutor>);
+        let exec_arc = Arc::clone(&rt) as Arc<dyn SignedEndpointExecutor>;
+        match &rt.scoped_app_id {
+            Some(aid) => {
+                rt.db
+                    .set_named_signed_endpoint_executor(aid, Arc::clone(&exec_arc));
+                if rt.db.signed_endpoint_executor().is_none() {
+                    rt.db.set_signed_endpoint_executor(exec_arc);
+                }
+            }
+            None => {
+                rt.db.set_signed_endpoint_executor(exec_arc);
+            }
+        }
         rt.spawn_owner_event_router();
         rt
     }

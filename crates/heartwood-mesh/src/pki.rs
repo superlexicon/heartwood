@@ -82,6 +82,47 @@ impl PlatformRootCa {
         &self.ca_pem
     }
 
+    pub fn ca_key_pem(&self) -> String {
+        self.ca_key.serialize_pem()
+    }
+
+    /// Exports the Root CA private key to an air-gapped `0600` PEM file (`offline_root_ca.key`)
+    /// so operators can issue Day-2 validator / Elastic Standby / admin SPIFFE mTLS certificates
+    /// months or years after `hwood init` without re-keying `ca.crt`.
+    pub fn export_offline_ca_key_0600(&self, key_path: impl AsRef<Path>) -> Result<()> {
+        let mut pem = self.ca_key.serialize_pem();
+        let res = write_private_pem_0600(key_path.as_ref(), &pem);
+        for b in unsafe { pem.as_bytes_mut() } {
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        res
+    }
+
+    /// Reloads an existing `PlatformRootCa` from `ca.crt` and air-gapped `offline_root_ca.key`
+    /// for Day-2 `hwood issue-node-cert` / `hwood issue-admin-cert` ceremonies.
+    pub fn from_pem(
+        platform_name: impl Into<String>,
+        ca_cert_pem: &str,
+        ca_key_pem: &str,
+    ) -> Result<Self> {
+        ensure_rustls_crypto_provider();
+        let platform_name = platform_name.into();
+        let ca_key = KeyPair::from_pem(ca_key_pem)?;
+        let mut params = CertificateParams::default();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(DnType::CommonName, format!("{platform_name}-root-ca"));
+        let ca_cert = params.self_signed(&ca_key)?;
+        Ok(Self {
+            platform_name,
+            ca_key,
+            ca_cert,
+            ca_pem: ca_cert_pem.to_string(),
+        })
+    }
+
     /// Issues a SPIFFE-tagged X.509 certificate for a Core API node (`spiffe://<platform>/node/<id>`).
     pub fn issue_node_identity(
         &self,
@@ -155,6 +196,25 @@ impl PlatformRootCa {
         let ident = self.issue_admin_client_identity(admin_label)?;
         std::fs::write(dir.join(format!("{admin_label}.tls.crt")), &ident.cert_pem)?;
         write_private_pem_0600(&dir.join(format!("{admin_label}.tls.key")), &ident.key_pem)?;
+        Ok(ident)
+    }
+
+    /// Writes `ca.crt` and a single node's `node_<id>.crt` / `0600` `node_<id>.key` with extra DNS/IP SANs.
+    pub fn export_node_pem(
+        &self,
+        certs_dir: impl AsRef<Path>,
+        node_id: u64,
+        extra_sans: &[String],
+    ) -> Result<NodeMtlsIdentity> {
+        let dir = certs_dir.as_ref();
+        std::fs::create_dir_all(dir)?;
+        let ca_path = dir.join("ca.crt");
+        if !ca_path.exists() {
+            std::fs::write(&ca_path, &self.ca_pem)?;
+        }
+        let ident = self.issue_node_identity(node_id, extra_sans)?;
+        std::fs::write(dir.join(format!("node_{node_id}.crt")), &ident.cert_pem)?;
+        write_private_pem_0600(&dir.join(format!("node_{node_id}.key")), &ident.key_pem)?;
         Ok(ident)
     }
 
